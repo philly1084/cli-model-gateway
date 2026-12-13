@@ -1,5 +1,9 @@
 import { spawn, type ChildProcessWithoutNullStreams, type SpawnOptions } from "node:child_process";
+import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import process from "node:process";
+import { AGY_IMAGE_MODEL_ID, DEFAULT_MEDIA_MAX_BYTES, detectImageMime } from "../media/store.js";
 import { buildPrompt } from "../utils/prompt.js";
 import { resolveReasoningEffort } from "../utils/reasoning.js";
 
@@ -8,8 +12,15 @@ export type FinishReason = "stop" | "tool_calls" | "length" | "content_filter" |
 export interface GatewayRequest {
   prompt?: unknown;
   messages?: unknown;
+  requestKind?: unknown;
   reasoningEffort?: unknown;
   metadata?: unknown;
+}
+
+export interface AgyImageResult {
+  b64_json: string;
+  mime: string;
+  revised_prompt?: string;
 }
 
 export interface JsonContract {
@@ -21,6 +32,7 @@ export type AgySubscriptionMode = "http" | "local" | "ssh";
 
 export interface AgySubscriptionConfig {
   enabled: boolean;
+  imageEnabled?: boolean;
   mode: AgySubscriptionMode;
   url?: string;
   token?: string;
@@ -31,6 +43,7 @@ export interface AgySubscriptionConfig {
   sshUser?: string;
   sshPort: number;
   printTimeout: string;
+  imagePrintTimeout?: string;
 }
 
 export interface AgyLaunch {
@@ -53,9 +66,11 @@ const ALLOWED_MODELS = new Set(["gemini-4-neon", "gemini-4-hydrogen"]);
 const ALLOWED_EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
 const DEFAULT_EXECUTABLE = "agy";
 const DEFAULT_PRINT_TIMEOUT = "10m";
+const DEFAULT_IMAGE_PRINT_TIMEOUT = "240s";
 const DEFAULT_SSH_PORT = 22;
+const IMAGE_FILE_EXT = /\.(?:png|jpe?g|webp)$/i;
 
-type SpawnFn = (
+export type SpawnFn = (
   command: string,
   args: string[],
   options: SpawnOptions,
@@ -98,6 +113,7 @@ export function loadAgySubscriptionConfig(env: NodeJS.ProcessEnv = process.env):
   }
   return {
     enabled: isTruthyEnv(env.AGY_SUBSCRIPTION_ENABLED),
+    imageEnabled: isTruthyEnv(env.AGY_IMAGE_ENABLED),
     mode: modeRaw,
     url: env.AGY_SUBSCRIPTION_URL?.trim() || undefined,
     token: env.AGY_SUBSCRIPTION_TOKEN?.trim() || undefined,
@@ -108,6 +124,7 @@ export function loadAgySubscriptionConfig(env: NodeJS.ProcessEnv = process.env):
     sshUser: env.AGY_SUBSCRIPTION_SSH_USER?.trim() || undefined,
     sshPort,
     printTimeout: env.AGY_SUBSCRIPTION_PRINT_TIMEOUT?.trim() || DEFAULT_PRINT_TIMEOUT,
+    imagePrintTimeout: env.AGY_IMAGE_PRINT_TIMEOUT?.trim() || DEFAULT_IMAGE_PRINT_TIMEOUT,
   };
 }
 
@@ -300,39 +317,117 @@ export function extractJsonObject(text: string): AgyJsonEnvelope | undefined {
 export async function runAgyLaunch(
   launch: AgyLaunch,
   spawnFn: SpawnFn = ((command, args, options) => spawn(command, args, options)) as SpawnFn,
+  timeoutMs?: number,
 ): Promise<string> {
   const child = spawnFn(launch.executable, launch.args, {
-    cwd: launch.cwd,
-    env: launch.env,
-    stdio: ["ignore", "pipe", "pipe"],
-    windowsHide: true,
+    cwd: launch.cwd, env: launch.env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true,
   });
-  let stdout = "";
-  let stderr = "";
+  let stdout = "", stderr = "", timedOut = false;
+  let killTimer: ReturnType<typeof setTimeout> | undefined;
+  const timer = timeoutMs && timeoutMs > 0 ? setTimeout(() => {
+    timedOut = true;
+    try { child.kill("SIGTERM"); } catch { /* ignore */ }
+    killTimer = setTimeout(() => { try { child.kill("SIGKILL"); } catch { /* ignore */ } }, 1000);
+    killTimer.unref();
+  }, timeoutMs) : undefined;
+  timer?.unref();
   child.stdout?.setEncoding("utf8");
-  child.stdout?.on("data", (chunk: string) => {
-    stdout += chunk;
-  });
+  child.stdout?.on("data", (chunk: string) => { stdout += chunk; });
   child.stderr?.setEncoding("utf8");
-  child.stderr?.on("data", (chunk: string) => {
-    stderr += chunk;
-  });
+  child.stderr?.on("data", (chunk: string) => { stderr += chunk; });
   const exitCode = await new Promise<number>((resolve, reject) => {
-    child.on("error", reject);
-    child.on("close", (code) => resolve(code ?? 1));
+    const clear = () => { if (timer) clearTimeout(timer); if (killTimer) clearTimeout(killTimer); };
+    child.on("error", (err) => { clear(); reject(err); });
+    child.on("close", (code) => { clear(); resolve(code ?? 1); });
   });
+  if (timedOut) throw Object.assign(new Error(`agy command timed out after ${timeoutMs}ms.`), { code: "timeout" });
   if (exitCode !== 0) {
-    throw new Error(
-      [
-        `agy-subscription command exited with code ${exitCode}.`,
-        stderr.trim() ? `stderr: ${sanitizeDiagnostic(stderr)}` : "",
-        stdout.trim() ? `stdout: ${sanitizeDiagnostic(stdout)}` : "",
-      ]
-        .filter(Boolean)
-        .join("\n"),
-    );
+    throw new Error([
+      `agy-subscription command exited with code ${exitCode}.`,
+      stderr.trim() ? `stderr: ${sanitizeDiagnostic(stderr)}` : "",
+      stdout.trim() ? `stdout: ${sanitizeDiagnostic(stdout)}` : "",
+    ].filter(Boolean).join("\n"));
   }
   return stdout;
+}
+
+export function parseAgyDurationMs(raw: string | undefined, fallbackMs: number): number {
+  const m = /^(\d+(?:\.\d+)?)(ms|s|m)?$/i.exec(raw?.trim() ?? "");
+  const amount = m ? Number(m[1]) : NaN;
+  if (!m || !Number.isFinite(amount) || amount <= 0) return fallbackMs;
+  const unit = (m[2] ?? "s").toLowerCase();
+  return Math.round(unit === "ms" ? amount : unit === "m" ? amount * 60_000 : amount * 1000);
+}
+
+export function buildAgyImagePrompt(prompt: string, size?: string): string {
+  const sizeHint = size && size !== "auto" ? ` Target size: ${size}.` : "";
+  return `Generate a single image matching the prompt below and save it as output.png in the current directory. Do not perform any other tasks or create other files.${sizeHint}\n\nPrompt: ${prompt.trim()}`;
+}
+
+export function buildAgyImageArgv(options: { prompt: string; size?: string; printTimeout?: string }): string[] {
+  return ["-p", buildAgyImagePrompt(options.prompt, options.size), "--dangerously-skip-permissions", "--output-format", "text", "--print-timeout", options.printTimeout?.trim() || DEFAULT_IMAGE_PRINT_TIMEOUT];
+}
+
+async function findGeneratedImageFile(dir: string, depth = 0): Promise<{ bytes: Buffer; mime: string } | null> {
+  if (depth > 2) return null;
+  for (const entry of await readdir(dir, { withFileTypes: true })) {
+    const fullPath = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      const nested = await findGeneratedImageFile(fullPath, depth + 1);
+      if (nested) return nested;
+      continue;
+    }
+    if (!entry.isFile() || !IMAGE_FILE_EXT.test(entry.name)) continue;
+    const bytes = await readFile(fullPath);
+    const mime = detectImageMime(bytes);
+    if (bytes.length > 0 && mime && mime !== "image/gif") return { bytes, mime };
+  }
+  return null;
+}
+
+export async function runAgyImageGeneration(opts: {
+  executable: string; prompt: string; size?: string; printTimeout?: string;
+  timeoutMs?: number; maxBytes?: number; tempBaseDir?: string; spawnFn?: SpawnFn;
+}): Promise<AgyImageResult> {
+  const prompt = opts.prompt.trim();
+  if (!prompt) throw Object.assign(new Error("empty_prompt"), { code: "empty_prompt" });
+  const printTimeout = opts.printTimeout?.trim() || DEFAULT_IMAGE_PRINT_TIMEOUT;
+  const timeoutMs = opts.timeoutMs ?? parseAgyDurationMs(printTimeout, 240_000) + 5000;
+  const maxBytes = opts.maxBytes ?? DEFAULT_MEDIA_MAX_BYTES;
+  const tempDir = await mkdtemp(path.join(opts.tempBaseDir ?? os.tmpdir(), "agy-image-"));
+  try {
+    await runAgyLaunch({
+      executable: opts.executable,
+      args: buildAgyImageArgv({ prompt, size: opts.size, printTimeout }),
+      cwd: tempDir,
+      env: { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: "true" },
+    }, opts.spawnFn, timeoutMs);
+    const found = await findGeneratedImageFile(tempDir);
+    if (!found) throw Object.assign(new Error("agy image generation produced no image file."), { code: "no_image_produced" });
+    if (found.bytes.length > maxBytes) throw Object.assign(new Error(`Generated image exceeds maximum allowed size of ${maxBytes} bytes.`), { code: "media_too_large" });
+    return { b64_json: found.bytes.toString("base64"), mime: found.mime };
+  } finally {
+    await rm(tempDir, { recursive: true, force: true });
+  }
+}
+
+export async function generateImageViaHttp(config: AgySubscriptionConfig, opts: { prompt: string; size?: string }, fetchFn: FetchFn = fetch): Promise<AgyImageResult> {
+  if (!config.url) throw new Error("AGY_SUBSCRIPTION_URL is required for http mode.");
+  if (!config.token) throw new Error("AGY_SUBSCRIPTION_TOKEN is required for http mode.");
+  const response = await fetchFn(new URL("/v1/images", config.url).toString(), {
+    method: "POST",
+    headers: { authorization: `Bearer ${config.token}`, "content-type": "application/json" },
+    body: JSON.stringify({ prompt: opts.prompt, size: opts.size, printTimeout: config.imagePrintTimeout || DEFAULT_IMAGE_PRINT_TIMEOUT }),
+  });
+  const text = await response.text();
+  if (!response.ok) throw new Error(`agy-subscription worker returned HTTP ${response.status}.`);
+  const parsed = JSON.parse(text) as Partial<AgyImageResult>;
+  if (typeof parsed.b64_json !== "string" || !parsed.b64_json.trim()) throw new Error("agy-subscription worker returned no image data.");
+  return {
+    b64_json: parsed.b64_json.trim(),
+    mime: typeof parsed.mime === "string" && parsed.mime.trim() ? parsed.mime.trim() : "image/png",
+    ...(typeof parsed.revised_prompt === "string" && parsed.revised_prompt.trim() ? { revised_prompt: parsed.revised_prompt.trim() } : {}),
+  };
 }
 
 const TRANSIENT_AGY_ERRORS = [
@@ -446,8 +541,38 @@ export async function completeRequest(
   config: AgySubscriptionConfig,
   model: string,
   request: GatewayRequest,
-  options: { spawnFn?: SpawnFn; fetchFn?: FetchFn } = {},
+  options: { spawnFn?: SpawnFn; fetchFn?: FetchFn; timeoutMs?: number } = {},
 ): Promise<JsonContract> {
+  if (request.requestKind === "images_generations" || model.trim() === AGY_IMAGE_MODEL_ID) {
+    if (!config.imageEnabled) {
+      throw Object.assign(
+        new Error("agy image generation is disabled. Set AGY_IMAGE_ENABLED=true to opt in."),
+        { code: "provider_disabled" },
+      );
+    }
+    const prompt = buildAgyPrompt(request);
+    const meta = request.metadata && typeof request.metadata === "object"
+      ? (request.metadata as Record<string, unknown>)
+      : undefined;
+    const size = typeof meta?.size === "string" && meta.size.trim() ? meta.size.trim() : undefined;
+    if (config.mode === "ssh") {
+      throw new Error("agy image generation supports http and local modes only.");
+    }
+    const image = config.mode === "http"
+      ? await generateImageViaHttp(config, { prompt, size }, options.fetchFn)
+      : await runAgyImageGeneration({
+          executable: config.executable,
+          prompt,
+          size,
+          printTimeout: config.imagePrintTimeout,
+          timeoutMs: options.timeoutMs,
+          spawnFn: options.spawnFn,
+        });
+    return {
+      output_text: JSON.stringify({ data: [image] }),
+      finish_reason: "stop",
+    };
+  }
   assertEnabled(config);
   const resolvedModel = resolveAgyModel(model);
   const prompt = buildAgyPrompt(request);

@@ -1,3 +1,6 @@
+# Optional image generation model `gemini-flash-image` (primary gemini-3.1-flash-image,
+# fallback gemini-2.5-flash-image via generateContent responseModalities: [IMAGE]) is
+# exposed only when GEMINI_IMAGE_ENABLED=true (free-tier keys have limit 0).
 id: gemini-api
 # Measured free-tier hints (2026-09), per project, not enforced here:
 # flash: 5 RPM / 20 RPD; flash-lite: 15 RPM / 500 RPD.

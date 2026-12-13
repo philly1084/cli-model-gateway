@@ -6,9 +6,11 @@ import {
   parseAgyJsonOutput,
   resolveAgyEffort,
   resolveAgyModel,
+  runAgyImageGeneration,
   runAgyLaunchWithRetry,
   sanitizeDiagnostic,
   type GatewayRequest,
+  type SpawnFn,
 } from "./agy-subscription-bridge.js";
 
 const DEFAULT_BIND = "127.0.0.1";
@@ -66,7 +68,13 @@ function send(res: ServerResponse, status: number, body: unknown): void {
   res.end(JSON.stringify(body));
 }
 
-export function createAgySubscriptionWorker(config: WorkerListenConfig) {
+export interface WorkerDeps {
+  spawnFn?: SpawnFn;
+  timeoutMs?: number;
+  tempBaseDir?: string;
+}
+
+export function createAgySubscriptionWorker(config: WorkerListenConfig, deps: WorkerDeps = {}) {
   return createServer(async (req, res) => {
     try {
       const url = new URL(req.url ?? "/", "http://agy-subscription.local");
@@ -76,6 +84,32 @@ export function createAgySubscriptionWorker(config: WorkerListenConfig) {
       }
       if (req.method === "GET" && url.pathname === "/healthz") {
         send(res, 200, { ok: true });
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/v1/images") {
+        const parsed = JSON.parse(await readBody(req)) as {
+          prompt?: unknown;
+          size?: unknown;
+          printTimeout?: unknown;
+        };
+        const prompt = typeof parsed.prompt === "string" ? parsed.prompt.trim() : "";
+        if (!prompt) {
+          send(res, 400, { ok: false, error: "empty_prompt" });
+          return;
+        }
+        const image = await runAgyImageGeneration({
+          executable: config.executable,
+          prompt,
+          size: typeof parsed.size === "string" && parsed.size.trim() ? parsed.size.trim() : undefined,
+          printTimeout:
+            typeof parsed.printTimeout === "string" && parsed.printTimeout.trim()
+              ? parsed.printTimeout.trim()
+              : undefined,
+          timeoutMs: deps.timeoutMs,
+          tempBaseDir: deps.tempBaseDir,
+          spawnFn: deps.spawnFn,
+        });
+        send(res, 200, image);
         return;
       }
       if (req.method !== "POST" || url.pathname !== "/v1/complete") {
@@ -119,7 +153,11 @@ export function createAgySubscriptionWorker(config: WorkerListenConfig) {
       );
       send(res, 200, parseAgyJsonOutput(stdout));
     } catch (error) {
-      send(res, 500, {
+      const code = error && typeof error === "object" && "code" in error
+        ? String((error as { code?: unknown }).code)
+        : "";
+      const status = code === "timeout" ? 504 : code === "no_image_produced" ? 502 : 500;
+      send(res, status, {
         ok: false,
         error: sanitizeDiagnostic(error instanceof Error ? error.message : "worker_failed"),
       });

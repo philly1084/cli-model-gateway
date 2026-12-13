@@ -1,3 +1,5 @@
+# Optional image generation model `google-nano-banana` (capabilities: [image_generation],
+# manualOnly: true) is exposed when AGY_IMAGE_ENABLED=true and configured in providers.yaml.
 id: agy-subscription
 type: cli
 auth:

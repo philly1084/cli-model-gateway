@@ -104,6 +104,7 @@ export const imageGenerationsRequestSchema = z.object({
   size: z.string().optional(),
   quality: z.string().optional(),
   style: z.string().optional(),
+  response_format: z.enum(["b64_json", "url"]).optional(),
   user: z.string().optional(),
 }).passthrough();
 

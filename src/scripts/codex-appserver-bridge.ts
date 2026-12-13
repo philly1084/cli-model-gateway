@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 import { resolveReasoningEffort, returnedReasoningEffort } from "../utils/reasoning";
 import { isProfileManagedModel } from "../utils/route-table.js";
 import { getCodexExecutableCandidates } from "../utils/runtime-template-vars";
+import { isChatGptUsageLimitMessage } from "../utils/upstream-error.js";
 
 interface GatewayMessage {
   role?: unknown;
@@ -1433,6 +1434,13 @@ function parseModelProvider(): string {
   return "openai";
 }
 
+export const DEFAULT_CODEX_IMAGE_TURN_MODEL = "gpt-6.3-astra";
+
+export function parseImageTurnModel(env: NodeJS.ProcessEnv = process.env): string {
+  const value = env.CODEX_IMAGE_TURN_MODEL?.trim();
+  return value || DEFAULT_CODEX_IMAGE_TURN_MODEL;
+}
+
 function parseChatGptFallbackModel(): string {
   if (
     typeof process.env.CODEX_APPSERVER_CHATGPT_FALLBACK_MODEL === "string" &&
@@ -1477,27 +1485,29 @@ function shouldTryNextCodexExecutable(error: unknown): boolean {
   return message.includes("Failed to start Codex app-server via");
 }
 
-function isChatGptCodexLatestUnsupportedError(error: unknown): boolean {
+export function isChatGptCodexLatestUnsupportedError(error: unknown): boolean {
   const message =
     error instanceof Error ? error.message : String(error ?? "");
+  if (isChatGptUsageLimitMessage(message)) {
+    return false;
+  }
   const lower = message.toLowerCase();
   return (
     lower.includes("codex-latest") &&
-    lower.includes("not supported") &&
-    lower.includes("chatgpt account")
+    (lower.includes("not supported") || lower.includes("not found") || lower.includes("unavailable"))
   );
 }
 
 export function resolveCodexAppServerTurnModel(
   model: string,
   requestKind: GatewayRequest["requestKind"],
-  chatGptFallbackModel: string,
+  chatGptFallbackModel: string = parseImageTurnModel(),
   allowInternalFallback = true,
 ): string {
   if (
     allowInternalFallback &&
     requestKind === "images_generations" &&
-    model === "codex-latest" &&
+    (model === "codex-latest" || model === "gpt-image-2" || model === "astra-image") &&
     chatGptFallbackModel !== model
   ) {
     return chatGptFallbackModel;
@@ -1653,10 +1663,11 @@ async function run(): Promise<void> {
 
     // Bounded requests account for model attempts in the registry, not inside a bridge.
     const allowInternalFallback = getRequestMetadata(request)?.gateway_policy === undefined;
+    const turnFallbackModel = isImageGenerationRequest ? parseImageTurnModel() : chatGptFallbackModel;
     let selectedModel = resolveCodexAppServerTurnModel(
       model,
       request.requestKind,
-      chatGptFallbackModel,
+      turnFallbackModel,
       allowInternalFallback,
     );
     if (selectedModel !== model) {
@@ -1686,10 +1697,10 @@ async function run(): Promise<void> {
       if (
         allowInternalFallback &&
         selectedModel === "codex-latest" &&
-        chatGptFallbackModel !== selectedModel &&
+        turnFallbackModel !== selectedModel &&
         isChatGptCodexLatestUnsupportedError(error)
       ) {
-        selectedModel = chatGptFallbackModel;
+        selectedModel = turnFallbackModel;
         process.stderr.write(
           `codex-appserver-bridge: model codex-latest rejected for ChatGPT account; retrying with ${selectedModel}\n`,
         );

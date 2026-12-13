@@ -3,6 +3,17 @@ import { imageInput } from "../utils/image-input.js";
 import { actorPreviewInput } from "../utils/actor-preview-input.js";
 import { ContentNormalizer, normalizeContent, normalizeFinishReason, completeUsage, stripProviderFields, gatewayError } from "../utils/output-normalization.js";
 import { ModelUnavailableForPlanError, UpstreamError } from "../utils/upstream-error.js";
+import {
+  AGY_IMAGE_MODEL_ID,
+  GEMINI_IMAGE_MODEL_ID,
+  MediaStore,
+  isAgyImageEnabled,
+  isGeminiImageEnabled,
+  loadImageCaps,
+  resolveMediaPublicBaseUrl,
+  validateImageRequestCaps,
+} from "../media/store.js";
+import { GEMINI_IMAGE_FALLBACK_MODEL, GEMINI_IMAGE_PRIMARY_MODEL, generateGeminiImage } from "../media/gemini-image.js";
 import { strictToolCalls, migrateToolHistory, ToolContractError, toolContractErrorPayload } from "../utils/tool-contract.js";
 import { registerEmbeddingsRoutes } from "./embeddings.js";
 import type { EmbeddingsConfig } from "../types.js";
@@ -729,6 +740,8 @@ function filterToolsByFrontendAllowlist(
 interface OpenAiRoutesOptions {
   embeddings?: EmbeddingsConfig;
   embeddingsFetch?: typeof fetch;
+  mediaStore?: MediaStore;
+  geminiImageFetch?: typeof fetch;
   registry: ProviderRegistry;
   n8nApiKeys: Set<string>;
   defaultReasoningEffort?: ReasoningEffort;
@@ -766,21 +779,61 @@ export const openAiRoutes: FastifyPluginAsync<OpenAiRoutesOptions> = async (
 
   registerEmbeddingsRoutes(app, options.embeddings, options.embeddingsFetch);
 
-  app.get("/models", async () => ({
-    object: "list",
-    data: options.registry.listModels().map((model) => ({
-      id: model.id,
-      object: "model",
-      created: 0,
-      owned_by: model.providerId,
-      description: model.description,
-      provider_model: model.providerModel,
-      execution_policy_version: EXECUTION_POLICY_VERSION,
-      fallback_models: model.fallbackModels,
-      capabilities: model.capabilities,
-      benchmark: model.benchmark,
-    })),
-  }));
+  const mediaStore = options.mediaStore ?? new MediaStore();
+  app.addHook("onClose", async () => {
+    if (!options.mediaStore) mediaStore.close();
+  });
+
+  app.get("/media/:id", async (request, reply) => {
+    const id = typeof (request.params as { id?: string }).id === "string"
+      ? (request.params as { id: string }).id
+      : "";
+    const media = await mediaStore.get(id);
+    if (!media) {
+      return sendOpenAiError(reply, 404, "Media not found or expired.", "not_found", "media_not_found");
+    }
+    reply.header("Content-Type", media.mime);
+    reply.header("Content-Length", String(media.bytes));
+    reply.header("Cache-Control", "private, no-store");
+    reply.header("X-Content-Type-Options", "nosniff");
+    return reply.send(media.data);
+  });
+
+  app.get("/models", async () => {
+    const models = options.registry.listModels()
+      .filter((model) => {
+        if (model.id === AGY_IMAGE_MODEL_ID && !isAgyImageEnabled()) return false;
+        if (model.id === GEMINI_IMAGE_MODEL_ID && !isGeminiImageEnabled()) return false;
+        return true;
+      })
+      .map((model) => ({
+        id: model.id,
+        object: "model",
+        created: 0,
+        owned_by: model.providerId,
+        description: model.description,
+        provider_model: model.providerModel,
+        execution_policy_version: EXECUTION_POLICY_VERSION,
+        fallback_models: model.fallbackModels,
+        capabilities: model.capabilities,
+        benchmark: model.benchmark,
+      }));
+    if (isGeminiImageEnabled() && !models.some((model) => model.id === GEMINI_IMAGE_MODEL_ID)) {
+      models.push({
+        id: GEMINI_IMAGE_MODEL_ID,
+        object: "model",
+        created: 0,
+        owned_by: "gemini-api",
+        description: "Google Gemini Flash Image via generateContent API",
+        provider_model: GEMINI_IMAGE_PRIMARY_MODEL,
+        execution_policy_version: EXECUTION_POLICY_VERSION,
+        fallback_models: [GEMINI_IMAGE_FALLBACK_MODEL],
+        capabilities: ["image_generation"],
+        benchmark: undefined,
+      });
+    }
+    return { object: "list", data: models };
+  });
 
   app.get("/responses/:responseId", async (request, reply) => {
     const responseId =
@@ -1281,6 +1334,7 @@ export const openAiRoutes: FastifyPluginAsync<OpenAiRoutesOptions> = async (
   });
 
   app.post("/images/generations", async (request, reply) => {
+    const startedAt = Date.now();
     const validationResult = validateBody(request.body, imageGenerationsRequestSchema);
     if (!validationResult.success) {
       return sendOpenAiError(reply, 400, validationResult.error, "invalid_request_error");
@@ -1293,86 +1347,75 @@ export const openAiRoutes: FastifyPluginAsync<OpenAiRoutesOptions> = async (
       return sendOpenAiError(reply, 400, "prompt is required.");
     }
 
-    const n = Math.min(body.n ?? 1, 10);
-    const effectiveModel =
-      options.registry.resolvePreferredImageGenerationModel(body.model) ?? body.model;
+    if ((body.model === AGY_IMAGE_MODEL_ID && !isAgyImageEnabled()) || (body.model === GEMINI_IMAGE_MODEL_ID && !isGeminiImageEnabled())) {
+      const flag = body.model === AGY_IMAGE_MODEL_ID ? "AGY_IMAGE_ENABLED" : "GEMINI_IMAGE_ENABLED";
+      return sendOpenAiError(reply, 503, `Model ${body.model} is disabled. Set ${flag}=true to enable it.`, "provider_error", "provider_disabled");
+    }
+    const capError = validateImageRequestCaps({ prompt, n: body.n, size: body.size });
+    if (capError) return sendOpenAiError(reply, 400, capError, "invalid_request_error");
+
+    const caps = loadImageCaps();
+    const n = body.n ?? 1;
+    const responseFormat = body.response_format ?? "b64_json";
+    const isGeminiDirect = body.model === GEMINI_IMAGE_MODEL_ID;
+    const effectiveModel = isGeminiDirect ? GEMINI_IMAGE_MODEL_ID : options.registry.resolvePreferredImageGenerationModel(body.model) ?? body.model;
+    const providerId = isGeminiDirect ? "gemini-api" : options.registry.listModels().find((m) => m.id === effectiveModel)?.providerId ?? "unknown";
 
     try {
-      if (effectiveModel !== body.model) {
-        app.log.info(
-          {
-            requestedModel: body.model,
-            effectiveModel,
-          },
-          "Routed image generation request through preferred Codex-backed model.",
-        );
-      }
-
       const images: OpenAiImageItem[] = [];
       const providerResults: ProviderResult[] = [];
-
       for (let imageIndex = 0; imageIndex < n && images.length < n; imageIndex += 1) {
+        if (isGeminiDirect) {
+          const generated = await generateGeminiImage({ prompt, fetchFn: options.geminiImageFetch });
+          images.push({ b64_json: generated.b64_json, revised_prompt: generated.revised_prompt });
+          continue;
+        }
         const result = await options.registry.runModel(effectiveModel, {
           requestId: makeId("req"),
           messages: [{ role: "user", content: prompt }],
           tools: [],
           requestKind: "images_generations",
-          metadata: {
-            ...(body as Record<string, unknown>),
-            n: 1,
-            requested_count: n,
-            image_index: imageIndex,
-            requested_model: body.model,
-            effective_model: effectiveModel,
-          },
+          metadata: { ...(body as Record<string, unknown>), n: 1, requested_count: n, image_index: imageIndex, requested_model: body.model, effective_model: effectiveModel },
         });
-
         providerResults.push(result);
         const parsedImages = parseImageGenerationsFromResult(result);
         if (parsedImages.length === 0) {
-          request.log.warn(
-            {
-              requestedModel: body.model,
-              effectiveModel,
-              requestedCount: n,
-              imageIndex,
-              providerResult: summarizeProviderImageResult(result),
-            },
-            "Provider returned no parseable image data.",
-          );
-          return sendOpenAiError(
-            reply,
-            500,
-            "Provider returned no parseable image data.",
-            "provider_error",
-          );
+          request.log.warn({ provider: providerId, model: effectiveModel, durationMs: Date.now() - startedAt, promptLength: prompt.length, bytes: 0, status: "empty_provider_response" }, "Provider returned no parseable image data.");
+          return sendOpenAiError(reply, 500, "Provider returned no parseable image data.", "provider_error");
         }
-
         images.push(...parsedImages.slice(0, n - images.length));
       }
 
-      request.log.info(
-        {
-          requestedModel: body.model,
-          effectiveModel,
-          requestedCount: n,
-          parsedCount: images.length,
-          providerCallCount: providerResults.length,
-          returnedCount: images.length,
-          images: summarizeImageItemsForLog(images),
-        },
-        "Image generation response parsed.",
-      );
+      let totalBytes = 0;
+      const outputData: OpenAiImageItem[] = [];
+      const baseUrl = responseFormat === "url" ? resolveMediaPublicBaseUrl(request) : "";
+      for (const item of images) {
+        if (item.b64_json) {
+          const bytes = Buffer.from(item.b64_json, "base64");
+          if (bytes.length > caps.maxBytes) {
+            return sendOpenAiError(reply, 502, `Generated image exceeds maximum allowed size of ${caps.maxBytes} bytes.`, "provider_error", "media_too_large");
+          }
+          totalBytes += bytes.length;
+          if (responseFormat === "url") {
+            const stored = await mediaStore.save(bytes);
+            outputData.push({ url: `${baseUrl}/v1/media/${stored.id}`, ...(item.revised_prompt ? { revised_prompt: item.revised_prompt } : {}) });
+            continue;
+          }
+        }
+        outputData.push(item);
+      }
 
+      request.log.info({ provider: providerId, model: effectiveModel, requestedModel: body.model, durationMs: Date.now() - startedAt, promptLength: prompt.length, bytes: totalBytes, count: outputData.length, status: "ok" }, "Image generation completed.");
       return {
         created: Math.floor(Date.now() / 1000),
         model: effectiveModel,
         requested_model: body.model,
-        provider_call_count: providerResults.length,
+        provider_call_count: isGeminiDirect ? n : providerResults.length,
         usage: buildResponsesUsage(mergeProviderUsage(providerResults.map((item) => item.usage))),
-        data: images,
+        data: outputData,
       };
     } catch (error) {
+      request.log.warn({ provider: providerId, model: effectiveModel, requestedModel: body.model, durationMs: Date.now() - startedAt, promptLength: prompt.length, bytes: 0, status: "error" }, "Image generation failed.");
       return handleModelError(reply, error);
     }
   });
