@@ -280,7 +280,7 @@ export class CliProvider implements Provider {
       "gateway_benchmark_timeout_ms",
     );
     const imageRequestTimeoutMs =
-      request.requestKind === "images_generations"
+      request.requestKind === "images_generations" && this.id !== "agy-subscription"
         ? parsePositiveIntegerEnv("CODEX_APPSERVER_IMAGE_NO_PROGRESS_TIMEOUT_MS", 90_000) +
           parsePositiveIntegerEnv("CODEX_APPSERVER_IMAGE_COMMAND_GRACE_MS", 15_000)
         : undefined;

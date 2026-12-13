@@ -646,10 +646,10 @@ For frontend image generation, standardize on:
 
 Behavior:
 
-- Image-generation requests are routed through the model explicitly marked with `image_generation` capability, currently `gpt-image-2` backed by the OpenAI Codex CLI.
-- The Codex bridge explicitly invokes the built-in Codex CLI image workflow (equivalent to adding `$imagegen` to the prompt).
-- Image fallback chains skip models that are not explicitly image-generation capable, so Gemini chat models are not used for image generation.
-- Request fields such as `size`, `quality`, `style`, `background`, `response_format`, and other passthrough image metadata remain available to the downstream provider flow.
+- Image-generation requests route to `gpt-image-2` (alias `astra-image`) via Codex CLI by default, using `CODEX_IMAGE_TURN_MODEL` (default `gpt-6.3-astra`) instead of `codex-latest` when rejected and classifying ChatGPT usage limits as HTTP 429 `rate_limited`.
+- Optional Google image providers are off by default: set `AGY_IMAGE_ENABLED=true` on the gateway and, in HTTP mode, the worker to expose `google-nano-banana` (via the Antigravity CLI worker `POST /v1/images` or local mode) and `GEMINI_IMAGE_ENABLED=true` to expose `gemini-flash-image` (Gemini `generateContent` `responseModalities: ["IMAGE"]`, primary `gemini-3.1-flash-image`, fallback `gemini-2.5-flash-image`).
+- `response_format` supports `"b64_json"` (default) and `"url"`, which stores expiring bytes in `GATEWAY_MEDIA_DIR` (TTL `GATEWAY_MEDIA_TTL_HOURS`, default 24h) and returns `<GATEWAY_PUBLIC_BASE_URL or request origin>/v1/media/<id>` served behind the same `/v1` API key auth (`GET /v1/media/:id`).
+- Env-overridable caps: `GATEWAY_IMAGE_MAX_N` (default `2`), `GATEWAY_IMAGE_ALLOWED_SIZES` (`256x256,512x512,1024x1024,1024x1536,1536x1024,auto`), `GATEWAY_IMAGE_MAX_PROMPT_CHARS` (default `4000`), and `GATEWAY_MEDIA_MAX_BYTES` (default 10 MB).
 
 Recommended request shape:
 

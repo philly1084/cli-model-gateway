@@ -92,6 +92,7 @@ test("collectImageGenerationItems converts Codex local image file URLs to base64
     });
 
     assert.deepEqual(images, [{ b64_json: pngBase64 }]);
+    assert.deepEqual(collectImageGenerationItems({ type: "imageGeneration", status: "completed", result: "", savedPath: imagePath }), images);
   } finally {
     rmSync(tempRoot, { recursive: true, force: true });
   }

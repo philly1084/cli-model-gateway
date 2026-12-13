@@ -868,6 +868,8 @@ test("images route prefers explicit Codex-backed image model when available", as
 });
 
 test("images route fans out multi-image requests into single-image provider calls", async () => {
+  const prevMaxN = process.env.GATEWAY_IMAGE_MAX_N;
+  process.env.GATEWAY_IMAGE_MAX_N = "3";
   const requestedCounts: unknown[] = [];
   const imageIndexes: unknown[] = [];
   let callCount = 0;
@@ -909,6 +911,7 @@ test("images route fans out multi-image requests into single-image provider call
     const body = response.json() as Record<string, unknown>;
     const data = body.data as Array<Record<string, unknown>>;
     assert.equal(callCount, 3);
+    assert.equal(body.provider_call_count, 3);
     assert.deepEqual(requestedCounts, [1, 1, 1]);
     assert.deepEqual(imageIndexes, [0, 1, 2]);
     assert.deepEqual(
@@ -920,6 +923,8 @@ test("images route fans out multi-image requests into single-image provider call
       ],
     );
   } finally {
+    if (prevMaxN === undefined) delete process.env.GATEWAY_IMAGE_MAX_N;
+    else process.env.GATEWAY_IMAGE_MAX_N = prevMaxN;
     await server.close();
   }
 });

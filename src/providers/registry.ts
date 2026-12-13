@@ -4,6 +4,13 @@ import { buildReasoningEffortReceipt, normalizeModelReasoningEffort, resolveReas
 import { applyProviderProfile, resolveProviderProfile } from "../provider-profiles.js";
 import { setTimeout as retryDelay } from "node:timers/promises";
 import { ModelUnavailableForPlanError, UpstreamError, replaySafeChat } from "../utils/upstream-error.js";
+import {
+  AGY_IMAGE_MODEL_ID,
+  ASTRA_IMAGE_ALIAS_ID,
+  GEMINI_IMAGE_MODEL_ID,
+  isAgyImageEnabled,
+  isGeminiImageEnabled,
+} from "../media/store.js";
 import { ExecutionPolicy } from "../utils/execution-policy";
 import { RequestCapabilityError, requestRequiresTools } from "../utils/request-capability.js";
 import { ToolContractError } from "../utils/tool-contract.js";
@@ -240,7 +247,13 @@ export class ProviderRegistry {
           "image_generation",
         ],
       },
-      ...[...this.models.values()].map((binding) => ({
+      ...[...this.models.values()]
+        .filter((binding) => {
+          if (binding.modelId === AGY_IMAGE_MODEL_ID && !isAgyImageEnabled()) return false;
+          if (binding.modelId === GEMINI_IMAGE_MODEL_ID && !isGeminiImageEnabled()) return false;
+          return true;
+        })
+        .map((binding) => ({
         id: binding.modelId,
         description: binding.description,
         providerId: binding.provider.id,
@@ -256,8 +269,17 @@ export class ProviderRegistry {
     return [...this.providers.values()];
   }
 
+  private resolveModelAlias(modelId?: string): string | undefined {
+    if (!modelId) return undefined;
+    if (modelId === ASTRA_IMAGE_ALIAS_ID && !this.models.has(modelId) && this.models.has("gpt-image-2")) {
+      return "gpt-image-2";
+    }
+    return modelId;
+  }
+
   resolvePreferredImageGenerationModel(requestedModelId?: string): string | undefined {
-    const requestedBinding = requestedModelId ? this.models.get(requestedModelId) : undefined;
+    const resolvedId = this.resolveModelAlias(requestedModelId);
+    const requestedBinding = resolvedId ? this.models.get(resolvedId) : undefined;
     if (requestedBinding && bindingSupportsImageGeneration(requestedBinding)) {
       return requestedBinding.modelId;
     }
@@ -778,6 +800,7 @@ export class ProviderRegistry {
     modelId: string,
     request: Omit<UnifiedRequest, "model" | "providerModel">,
   ): Promise<ProviderResult> {
+    modelId = this.resolveModelAlias(modelId) ?? modelId;
     request = { ...request, reasoningEffort: validateGpt62RequestEffort(modelId,request.metadata,request.reasoningEffort) };
     request = imageRequest(request, this.models.get(modelId)?.provider.id, modelId);
     const execution = new ExecutionPolicy({ ...request, model: modelId });
@@ -1682,13 +1705,17 @@ function roundNumber(value: number, fractionDigits: number): number {
 }
 
 function bindingSupportsImageGeneration(binding: ModelBinding): boolean {
-  return binding.capabilities.includes("image_generation");
+  return bindingSupportsCapability(binding, "image_generation");
 }
 
 function bindingSupportsCapability(
   binding: ModelBinding,
   capability: ModelCapability,
 ): boolean {
+  if (capability === "image_generation") {
+    if (binding.modelId === AGY_IMAGE_MODEL_ID && !isAgyImageEnabled()) return false;
+    if (binding.modelId === GEMINI_IMAGE_MODEL_ID && !isGeminiImageEnabled()) return false;
+  }
   return binding.capabilities.includes(capability);
 }
 

@@ -21,16 +21,32 @@ export function cliModelErrorDetector(patterns?: string[]): (stream: "stdout" | 
         const status = payload.status ?? payload.statusCode ?? payload.error?.status;
         const code = payload.error?.code ?? payload.error?.type;
         const message = payload.error?.message;
+        if (status === 401 || status === 403) continue;
+        if (status === 429 || code === "usage_limit_reached" || code === "rate_limit_exceeded" || (typeof message === "string" && isChatGptUsageLimitMessage(message))) {
+          return new UpstreamError(429, payload);
+        }
         if (status === 404 || code === "model_not_found" || (typeof message === "string" && matches(message))) {
           return new UpstreamError(status === 400 || status === 404 ? status : code === "model_not_found" ? 404 : 400, payload);
         }
       } catch { /* Incomplete JSON or a plain CLI diagnostic. */ }
+      if ((stream === "stderr" || /^(?:ERROR:\s*|error\b|you'?ve hit your usage limit\b)/i.test(line.trim())) && isChatGptUsageLimitMessage(diagnostic)) {
+        return new UpstreamError(429, { error: { code: "rate_limit_exceeded", message: diagnostic } });
+      }
       if ((stream === "stderr" || /^(?:ERROR:\s*|error\b|(?:the\s+)?(?:['"][^'"]{1,128}['"]\s+)?model\b)/i.test(line.trim())) && matches(diagnostic)) {
         return new UpstreamError(400, { error: { message: diagnostic } });
       }
     }
     return undefined;
   };
+}
+
+export function isChatGptUsageLimitMessage(message: string): boolean {
+  return /\b(?:hit|reached|exceeded) your usage limit\b|\busage_limit_reached\b|\b(?:chatgpt\s+)?(?:usage|rate) limit (?:has been |was )?(?:reached|exceeded)\b/i.test(message);
+}
+
+export function extractUsageLimitRetryAfter(message: string): string | undefined {
+  const match = /\b(?:try again|retry|resets?)\s+(at|after|in)\s+([0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?(?:\s*[AP]M)?(?:\s*(?:UTC|GMT|[AECPM][SD]T)\b)?|\d+\s*(?:seconds?|secs?|minutes?|mins?|hours?|hrs?|days?)|[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9:.+-]+Z?)/i.exec(message);
+  return match ? `${match[1]!.toLowerCase()} ${match[2]!.trim()}` : undefined;
 }
 
 function unsupportedModel(message: string): boolean {
@@ -42,17 +58,23 @@ export class UpstreamError extends Error {
   readonly upstreamCode?: string;
   readonly quotaExhausted: boolean;
   readonly retryAfterMs?: number;
-  constructor(readonly status?: number, payload?: unknown, decodeArrayErrors = true, retryAfter?: string | null) {
+  constructor(readonly status?: number, payload?: unknown, decodeArrayErrors = true, retryAfter?: string | null, safeMessage?: string) {
     const value = Array.isArray(payload) ? (decodeArrayErrors ? payload.find(item => item?.error)?.error : undefined) : (payload as { error?: unknown } | undefined)?.error;
     const error = value && typeof value === "object" ? value as Record<string, unknown> : {};
     const upstreamCode = error.code ?? error.status ?? error.type;
-    status ??= typeof error.code === "number" ? error.code : undefined;
+    const rawMessage = typeof error.message === "string" ? error.message : "";
+    const isUsageLimit = status !== 401 && status !== 403 && (upstreamCode === "usage_limit_reached" || isChatGptUsageLimitMessage(rawMessage));
+    status = isUsageLimit ? 429 : (status ?? (typeof error.code === "number" ? error.code : undefined));
     // Only known protocol codes are retained; upstream messages may contain secrets or content.
     const code = status === 401 || status === 403 || /UNAUTHENTICATED|PERMISSION_DENIED|invalid_authentication_error|invalid_api_key/.test(String(upstreamCode)) ? "auth"
-      : status === 404 || upstreamCode === "NOT_FOUND" || upstreamCode === "model_not_found" || ((status === 400 || status === undefined) && typeof error.message === "string" && unsupportedModel(error.message)) ? "model_unavailable"
-      : status === 429 || upstreamCode === "RESOURCE_EXHAUSTED" || upstreamCode === "rate_limit_exceeded" ? "rate_limited"
+      : isUsageLimit || status === 429 || upstreamCode === "RESOURCE_EXHAUSTED" || upstreamCode === "rate_limit_exceeded" ? "rate_limited"
+      : status === 404 || upstreamCode === "NOT_FOUND" || upstreamCode === "model_not_found" || ((status === 400 || status === undefined) && unsupportedModel(rawMessage)) ? "model_unavailable"
       : status === 503 || upstreamCode === "UNAVAILABLE" ? "capacity_exhausted" : "upstream_error";
-    super(`Provider API request failed (${status ?? "stream"}): ${code}`);
+    const retryWindow = isUsageLimit ? extractUsageLimitRetryAfter(rawMessage) : undefined;
+    const defaultMessage = isUsageLimit
+      ? (retryWindow ? `ChatGPT usage limit reached; try again ${retryWindow}.` : "ChatGPT usage limit reached; try again later.")
+      : `Provider API request failed (${status ?? "stream"}): ${code}`;
+    super(safeMessage ?? defaultMessage);
     this.code = code;
     this.status = status;
     // Retain classification and timing only; diagnostics can contain credentials.

@@ -4,7 +4,7 @@ import { validateActorPreviewMessages } from "../utils/actor-preview-input.js";
 import type { ChatMessage } from "../types.js";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import process from "node:process";
@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 import { resolveReasoningEffort, returnedReasoningEffort } from "../utils/reasoning";
 import { isProfileManagedModel } from "../utils/route-table.js";
 import { getCodexExecutableCandidates } from "../utils/runtime-template-vars";
+import { isChatGptUsageLimitMessage, UpstreamError } from "../utils/upstream-error.js";
 
 interface GatewayMessage {
   role?: unknown;
@@ -515,20 +516,6 @@ function collectImageOptionLines(request: GatewayRequest): string[] {
   return lines;
 }
 
-function parseRequestedImageCount(request: GatewayRequest): number {
-  const value = findRequestMetadataValue(request, ["n", "count", "image_count", "imageCount"]);
-  if (typeof value === "number" && Number.isFinite(value)) {
-    return Math.min(Math.max(Math.floor(value), 1), 10);
-  }
-  if (typeof value === "string") {
-    const parsed = Number.parseInt(value, 10);
-    if (Number.isFinite(parsed)) {
-      return Math.min(Math.max(parsed, 1), 10);
-    }
-  }
-  return 1;
-}
-
 export function buildImageGenerationPrompt(request: GatewayRequest): string {
   const messageText = buildMessageText(request).trim();
   const optionLines = collectImageOptionLines(request);
@@ -941,7 +928,9 @@ function normalizeImageGenerationRecord(record: Record<string, unknown>): ImageG
     normalizeBase64ImageData(directB64 ?? "") ??
     nestedResult?.b64_json ??
     imageData?.b64_json ??
-    inlineImage?.b64_json;
+    inlineImage?.b64_json ??
+    (record.type === "imageGeneration" && record.status === "completed" && typeof record.savedPath === "string"
+      ? normalizeLocalImageGenerationFilePath(record.savedPath)?.b64_json : undefined);
   const revisedPrompt = firstNonEmptyString(record.revised_prompt, record.revisedPrompt);
 
   if (
@@ -1070,7 +1059,9 @@ function normalizeLocalImageGenerationFilePath(filePath: string): ImageGeneratio
   }
 
   try {
-    const bytes = readFileSync(filePath);
+    const resolved = realpathSync(filePath);
+    if (!isAllowedLocalImageGenerationPath(resolved) || statSync(resolved).size > 25 * 1024 * 1024) return null;
+    const bytes = readFileSync(resolved);
     if (bytes.length === 0 || bytes.length > 25 * 1024 * 1024 || !isSupportedImageBytes(bytes)) {
       return null;
     }
@@ -1086,68 +1077,6 @@ function isAllowedLocalImageGenerationPath(filePath: string): boolean {
     normalized.includes("/.codex/generated_images/") ||
     normalized.includes("/.codex/artifacts/")
   );
-}
-
-function collectRecentCodexGeneratedImageItems(startedAt: number): ImageGenerationItem[] {
-  const root = getCodexGeneratedImagesRoot();
-  if (!root || !existsSync(root)) {
-    return [];
-  }
-
-  const candidates: Array<{ filePath: string; mtimeMs: number }> = [];
-  collectRecentImageFileCandidates(root, startedAt, candidates, 0);
-  candidates.sort((a, b) => a.mtimeMs - b.mtimeMs);
-
-  const items: ImageGenerationItem[] = [];
-  for (const candidate of candidates) {
-    const item = normalizeLocalImageGenerationFilePath(candidate.filePath);
-    if (item) {
-      items.push(item);
-    }
-  }
-  return items;
-}
-
-function getCodexGeneratedImagesRoot(): string {
-  const home = process.env.USERPROFILE || process.env.HOME || "";
-  return home ? join(home, ".codex", "generated_images") : "";
-}
-
-function collectRecentImageFileCandidates(
-  directory: string,
-  earliestMtimeMs: number,
-  out: Array<{ filePath: string; mtimeMs: number }>,
-  depth: number,
-): void {
-  if (depth > 4) {
-    return;
-  }
-
-  let entries: Array<{ name: string; isDirectory(): boolean; isFile(): boolean }>;
-  try {
-    entries = readdirSync(directory, { withFileTypes: true });
-  } catch {
-    return;
-  }
-
-  for (const entry of entries) {
-    const filePath = join(directory, entry.name);
-    if (entry.isDirectory()) {
-      collectRecentImageFileCandidates(filePath, earliestMtimeMs, out, depth + 1);
-      continue;
-    }
-    if (!entry.isFile() || !/\.(?:png|jpe?g|webp|gif|svg)$/i.test(entry.name)) {
-      continue;
-    }
-    try {
-      const stat = statSync(filePath);
-      if (stat.mtimeMs >= earliestMtimeMs) {
-        out.push({ filePath, mtimeMs: stat.mtimeMs });
-      }
-    } catch {
-      // Ignore files that disappear while scanning.
-    }
-  }
 }
 
 function isSupportedImageBytes(bytes: Buffer): boolean {
@@ -1433,6 +1362,13 @@ function parseModelProvider(): string {
   return "openai";
 }
 
+export const DEFAULT_CODEX_IMAGE_TURN_MODEL = "gpt-6.3-astra";
+
+export function parseImageTurnModel(env: NodeJS.ProcessEnv = process.env): string {
+  const value = env.CODEX_IMAGE_TURN_MODEL?.trim();
+  return value || DEFAULT_CODEX_IMAGE_TURN_MODEL;
+}
+
 function parseChatGptFallbackModel(): string {
   if (
     typeof process.env.CODEX_APPSERVER_CHATGPT_FALLBACK_MODEL === "string" &&
@@ -1477,27 +1413,29 @@ function shouldTryNextCodexExecutable(error: unknown): boolean {
   return message.includes("Failed to start Codex app-server via");
 }
 
-function isChatGptCodexLatestUnsupportedError(error: unknown): boolean {
+export function isChatGptCodexLatestUnsupportedError(error: unknown): boolean {
   const message =
     error instanceof Error ? error.message : String(error ?? "");
+  if (isChatGptUsageLimitMessage(message)) {
+    return false;
+  }
   const lower = message.toLowerCase();
   return (
     lower.includes("codex-latest") &&
-    lower.includes("not supported") &&
-    lower.includes("chatgpt account")
+    (lower.includes("not supported") || lower.includes("not found") || lower.includes("unavailable"))
   );
 }
 
 export function resolveCodexAppServerTurnModel(
   model: string,
   requestKind: GatewayRequest["requestKind"],
-  chatGptFallbackModel: string,
+  chatGptFallbackModel: string = parseImageTurnModel(),
   allowInternalFallback = true,
 ): string {
   if (
     allowInternalFallback &&
     requestKind === "images_generations" &&
-    model === "codex-latest" &&
+    (model === "codex-latest" || model === "gpt-image-2" || model === "astra-image") &&
     chatGptFallbackModel !== model
   ) {
     return chatGptFallbackModel;
@@ -1554,7 +1492,7 @@ async function run(): Promise<void> {
   const prompt = buildPrompt(request);
   const reasoningEffort = resolveReasoningEffort(request);
   const isImageGenerationRequest = request.requestKind === "images_generations";
-  const debugRpc = !privateSceneTurn(request.metadata as Record<string,unknown>|undefined) && isTruthyEnv(process.env.CODEX_APPSERVER_DEBUG_RPC);
+  const debugRpc = !isImageGenerationRequest && !privateSceneTurn(request.metadata as Record<string,unknown>|undefined) && isTruthyEnv(process.env.CODEX_APPSERVER_DEBUG_RPC);
   const codexExecutableCandidates = getCodexExecutableCandidates();
   const shouldStream =
     request.stream === true &&
@@ -1585,7 +1523,8 @@ async function run(): Promise<void> {
       childStderr = "";
       appServer = spawnCodexAppServer(executable, dynamicTools.length > 0, toolCatalog?.path, boundedOpenAi, disablesBuiltinWebSearch(model));
 
-      if (appServer.stderr) {
+      if (isImageGenerationRequest) appServer.stderr?.resume();
+      else if (appServer.stderr) {
         appServer.stderr.setEncoding("utf8");
         appServer.stderr.on("data", (chunk: string) => {
           childStderr += chunk;
@@ -1653,17 +1592,13 @@ async function run(): Promise<void> {
 
     // Bounded requests account for model attempts in the registry, not inside a bridge.
     const allowInternalFallback = getRequestMetadata(request)?.gateway_policy === undefined;
+    const turnFallbackModel = isImageGenerationRequest ? parseImageTurnModel() : chatGptFallbackModel;
     let selectedModel = resolveCodexAppServerTurnModel(
       model,
       request.requestKind,
-      chatGptFallbackModel,
+      turnFallbackModel,
       allowInternalFallback,
     );
-    if (selectedModel !== model) {
-      process.stderr.write(
-        `codex-appserver-bridge: image generation model ${model} is not supported for ChatGPT app-server turns; using ${selectedModel}\n`,
-      );
-    }
     let threadStartResult: Record<string, unknown>;
     try {
       threadStartResult = (await rpc.request(
@@ -1677,7 +1612,7 @@ async function run(): Promise<void> {
           sandbox: "read-only",
           experimentalRawEvents: true,
           persistExtendedHistory: false,
-          ...(privateSceneTurn(request.metadata as Record<string,unknown>|undefined) ? { ephemeral: true } : {}),
+          ...(isImageGenerationRequest || privateSceneTurn(request.metadata as Record<string,unknown>|undefined) ? { ephemeral: true } : {}),
           dynamicTools: dynamicTools.length > 0 ? dynamicTools : undefined,
         },
         startupRequestTimeoutMs,
@@ -1686,10 +1621,10 @@ async function run(): Promise<void> {
       if (
         allowInternalFallback &&
         selectedModel === "codex-latest" &&
-        chatGptFallbackModel !== selectedModel &&
+        turnFallbackModel !== selectedModel &&
         isChatGptCodexLatestUnsupportedError(error)
       ) {
-        selectedModel = chatGptFallbackModel;
+        selectedModel = turnFallbackModel;
         process.stderr.write(
           `codex-appserver-bridge: model codex-latest rejected for ChatGPT account; retrying with ${selectedModel}\n`,
         );
@@ -1704,7 +1639,7 @@ async function run(): Promise<void> {
             sandbox: "read-only",
             experimentalRawEvents: true,
             persistExtendedHistory: false,
-            ...(privateSceneTurn(request.metadata as Record<string,unknown>|undefined) ? { ephemeral: true } : {}),
+            ...(isImageGenerationRequest || privateSceneTurn(request.metadata as Record<string,unknown>|undefined) ? { ephemeral: true } : {}),
             dynamicTools: dynamicTools.length > 0 ? dynamicTools : undefined,
           },
           startupRequestTimeoutMs,
@@ -1756,9 +1691,6 @@ async function run(): Promise<void> {
     const reasoningParts: string[] = [];
     const imageItems: ImageGenerationItem[] = [];
     const imageItemKeys = new Set<string>();
-    const requestedImageCount = isImageGenerationRequest ? parseRequestedImageCount(request) : 1;
-    let localImageItemsSeenAt = 0;
-    let firstImageRequestEventSeenAt = 0;
     let streamedOutputText = "";
     let streamedReasoningText = "";
     let outputTextFinalized = false;
@@ -1809,8 +1741,10 @@ async function run(): Promise<void> {
         streamedReasoningText = nextText;
       }
     };
-    const appendImageItems = (items: ImageGenerationItem[]): void => {
-      for (const item of items) {
+    const appendImageItems = (value: unknown): void => {
+      if (!isImageGenerationRequest || !isObjectRecord(value)) return;
+      if (value.type === "userMessage" || (value.type === "message" && value.role !== "assistant")) return;
+      for (const item of collectImageGenerationItems(value)) {
         if (!item.url && !item.b64_json) {
           continue;
         }
@@ -1828,6 +1762,9 @@ async function run(): Promise<void> {
       // Flush delegated calls here even if no further RPC messages arrive.
       if (toolCallSeenAt && Date.now() - toolCallSeenAt > 1200 && !rpc.hasPendingMessages()) {
         break;
+      }
+      if (isImageGenerationRequest && !imageItems.length && Date.now() - startedAt > imageNoProgressTimeoutMs) {
+        throw new Error(turnFailedMessage || "Codex CLI image generation timed out.");
       }
       const incoming = await rpc.nextMessage(1000);
       if (!incoming || typeof incoming !== "object") {
@@ -1850,11 +1787,6 @@ async function run(): Promise<void> {
           ...summarizeRpcParams(params),
         });
       }
-      if (isImageGenerationRequest && params) {
-        firstImageRequestEventSeenAt ||= Date.now();
-        appendImageItems(collectImageGenerationItems(params));
-      }
-
       if (method === "item/agentMessage/delta" && params) {
         if (typeof params.threadId === "string" && params.threadId !== threadId) continue;
         if (turnId && typeof params.turnId === "string" && params.turnId !== turnId) continue;
@@ -1922,6 +1854,10 @@ async function run(): Promise<void> {
           continue;
         }
 
+        // Codex 0.177.4 reports its own image workflow as exec before imageGeneration.
+        // This notification is not a delegated tool request. Never execute its input.
+        if (isImageGenerationRequest && !dynamicTools.length && isObjectRecord(params.item) &&
+            params.item.type === "custom_tool_call" && params.item.name === "exec") continue;
         const call = parseToolCallFromRawItem(params.item, dynamicTools);
         const mappedName = call ? allowedToolNames.get(call.name) : undefined;
         if (call && !mappedName) throw new ToolContractError("tool_not_offered",call.name);
@@ -1941,9 +1877,7 @@ async function run(): Promise<void> {
           continue;
         }
 
-        if (isImageGenerationRequest) {
-          appendImageItems(collectImageGenerationItems(params.item));
-        }
+        appendImageItems(params.item);
 
         const content = collectAssistantContentFromRawItem(params.item);
         if (appendUniqueTextPart(reasoningParts, content.reasoningText)) {
@@ -1967,9 +1901,7 @@ async function run(): Promise<void> {
         if (turnId && incomingTurnId && incomingTurnId !== turnId) {
           continue;
         }
-        if (isImageGenerationRequest) {
-          appendImageItems(collectImageGenerationItems(params.item));
-        }
+        appendImageItems(params.item);
         const content = collectAssistantContentFromThreadItem(params.item);
         if (appendUniqueTextPart(reasoningParts, content.reasoningText)) {
           streamAggregateText("reasoning_delta", reasoningParts.join("\n").trim());
@@ -2039,39 +1971,6 @@ async function run(): Promise<void> {
         });
       }
 
-      if (isImageGenerationRequest) {
-        const beforeCount = imageItems.length;
-        appendImageItems(collectRecentCodexGeneratedImageItems(startedAt));
-        if (imageItems.length > beforeCount) {
-          localImageItemsSeenAt = Date.now();
-        }
-        if (
-          localImageItemsSeenAt &&
-          imageItems.length >= requestedImageCount &&
-          Date.now() - localImageItemsSeenAt > 1200
-        ) {
-          break;
-        }
-        if (
-          firstImageRequestEventSeenAt &&
-          imageItems.length === 0 &&
-          Date.now() - firstImageRequestEventSeenAt > imageNoProgressTimeoutMs
-        ) {
-          throw new Error(
-            `Codex CLI image generation produced no image artifact within ${imageNoProgressTimeoutMs}ms.`,
-          );
-        }
-        if (
-          isImageGenerationRequest &&
-          imageItems.length === 0 &&
-          Date.now() - startedAt > imageNoProgressTimeoutMs
-        ) {
-          throw new Error(
-            `Codex CLI image generation produced no image artifact within ${imageNoProgressTimeoutMs}ms of request start.`,
-          );
-        }
-      }
-
       if (toolCallSeenAt && Date.now() - toolCallSeenAt > 1200 && !rpc.hasPendingMessages()) {
         break;
       }
@@ -2089,7 +1988,7 @@ async function run(): Promise<void> {
       streamAggregateText("output_text_delta", outputText);
     }
 
-    if (isImageGenerationRequest && imageItems.length === 0 && !outputText && turnFailedMessage) {
+    if (isImageGenerationRequest && imageItems.length === 0 && turnFailedMessage) {
       throw new Error(turnFailedMessage);
     }
 
@@ -2179,6 +2078,13 @@ async function run(): Promise<void> {
     out.reasoning_effort = confirmedEffort;
     process.stdout.write(JSON.stringify(out));
   } catch (error) {
+    if (isImageGenerationRequest && !(error instanceof ToolContractError)) {
+      const message = error instanceof Error ? error.message : "";
+      const failure = new UpstreamError(undefined, { error: { message } });
+      if (failure.code === "rate_limited") throw new Error(JSON.stringify({ error: { code: "usage_limit_reached", message: failure.message } }));
+      if (failure.code === "model_unavailable") throw new Error("Model is not supported for this ChatGPT plan.");
+      throw new Error(/timed out/i.test(message) ? "Codex image generation timed out." : "Codex image generation failed.");
+    }
     if (!(error instanceof ToolContractError)) throw error;
     const payload = toolContractErrorPayload(error);
     if (shouldStream) writeStreamEvent({ type: "error", ...payload });

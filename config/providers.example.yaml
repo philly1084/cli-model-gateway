@@ -166,6 +166,12 @@ providers:
         capabilities: [chat, responses]
         manualOnly: true
         autoEligible: false
+      - id: google-nano-banana
+        providerModel: google-nano-banana
+        description: Google Nano Banana image generation via Antigravity CLI (requires AGY_IMAGE_ENABLED=true)
+        capabilities: [image_generation]
+        manualOnly: true
+        autoEligible: false
     responseCommand:
       executable: node
       args:
@@ -229,6 +235,12 @@ providers:
         providerModel: gemini-4-neon
         description: Gemini 4 Neon; paid tier only; thinking_level low/medium/high/xhigh (default high)
         capabilities: [chat, responses, tools, reasoning, structured_outputs]
+        manualOnly: true
+        autoEligible: false
+      - id: gemini-flash-image
+        providerModel: gemini-3.1-flash-image
+        description: Google Gemini Flash Image via generateContent API (requires GEMINI_IMAGE_ENABLED=true)
+        capabilities: [image_generation]
         manualOnly: true
         autoEligible: false
   - id: anthropic-api
