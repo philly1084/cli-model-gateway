@@ -108,6 +108,15 @@ export const imageGenerationsRequestSchema = z.object({
   user: z.string().optional(),
 }).passthrough();
 
+export const videoGenerationsRequestSchema = z.object({
+  model: z.string().min(1, "model is required"),
+  prompt: z.string().min(1, "prompt is required"),
+  seconds: z.number().int().optional(),
+  size: z.string().optional(),
+  n: z.number().int().optional(),
+  user: z.string().optional(),
+}).passthrough();
+
 export const documentGenerationsRequestSchema = z.object({
   model: z.string().min(1, "model is required"),
   prompt: z.unknown(),
@@ -254,6 +263,7 @@ export const codexAgentRunRequestSchema = z.object({
 export type ChatCompletionsRequest = z.infer<typeof chatCompletionsRequestSchema>;
 export type ResponsesRequest = z.infer<typeof responsesRequestSchema>;
 export type ImageGenerationsRequest = z.infer<typeof imageGenerationsRequestSchema>;
+export type VideoGenerationsRequest = z.infer<typeof videoGenerationsRequestSchema>;
 export type DocumentGenerationsRequest = z.infer<typeof documentGenerationsRequestSchema>;
 export type AudioSpeechRequest = z.infer<typeof audioSpeechRequestSchema>;
 export type AudioTranscriptionsRequest = z.infer<typeof audioTranscriptionsRequestSchema>;
