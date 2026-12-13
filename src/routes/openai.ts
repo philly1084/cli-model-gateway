@@ -14,6 +14,10 @@ import {
   validateImageRequestCaps,
 } from "../media/store.js";
 import { GEMINI_IMAGE_FALLBACK_MODEL, GEMINI_IMAGE_PRIMARY_MODEL, generateGeminiImage } from "../media/gemini-image.js";
+import { VideoJobManager } from "../media/video-jobs.js";
+import { ASTRA_VIDEO_MODEL_ID, GOOGLE_VEO_MODEL_ID } from "../media/video-providers.js";
+import { loadVideoConfig } from "../config.js";
+import { listEnabledVideoModels, registerVideoRoutes } from "./videos.js";
 import { strictToolCalls, migrateToolHistory, ToolContractError, toolContractErrorPayload } from "../utils/tool-contract.js";
 import { registerEmbeddingsRoutes } from "./embeddings.js";
 import type { EmbeddingsConfig } from "../types.js";
@@ -741,6 +745,8 @@ interface OpenAiRoutesOptions {
   embeddings?: EmbeddingsConfig;
   embeddingsFetch?: typeof fetch;
   mediaStore?: MediaStore;
+  videoManager?: VideoJobManager;
+  videoFetch?: typeof fetch;
   geminiImageFetch?: typeof fetch;
   registry: ProviderRegistry;
   n8nApiKeys: Set<string>;
@@ -780,9 +786,13 @@ export const openAiRoutes: FastifyPluginAsync<OpenAiRoutesOptions> = async (
   registerEmbeddingsRoutes(app, options.embeddings, options.embeddingsFetch);
 
   const mediaStore = options.mediaStore ?? new MediaStore();
+  const videoManager = options.videoManager ?? new VideoJobManager({ mediaStore, fetchFn: options.videoFetch });
   app.addHook("onClose", async () => {
+    if (!options.videoManager) videoManager.close();
     if (!options.mediaStore) mediaStore.close();
   });
+
+  registerVideoRoutes(app, { videoManager });
 
   app.get("/media/:id", async (request, reply) => {
     const id = typeof (request.params as { id?: string }).id === "string"
@@ -800,10 +810,13 @@ export const openAiRoutes: FastifyPluginAsync<OpenAiRoutesOptions> = async (
   });
 
   app.get("/models", async () => {
+    const videoCfg = loadVideoConfig();
     const models = options.registry.listModels()
       .filter((model) => {
         if (model.id === AGY_IMAGE_MODEL_ID && !isAgyImageEnabled()) return false;
         if (model.id === GEMINI_IMAGE_MODEL_ID && !isGeminiImageEnabled()) return false;
+        if (model.id === GOOGLE_VEO_MODEL_ID && !videoCfg.geminiEnabled) return false;
+        if (model.id === ASTRA_VIDEO_MODEL_ID && !videoCfg.astraEnabled) return false;
         return true;
       })
       .map((model) => ({
@@ -832,7 +845,8 @@ export const openAiRoutes: FastifyPluginAsync<OpenAiRoutesOptions> = async (
         benchmark: undefined,
       });
     }
-    return { object: "list", data: models };
+    const videoModels = listEnabledVideoModels().filter((v) => !models.some((m) => m.id === v.id));
+    return { object: "list", data: [...models, ...videoModels] };
   });
 
   app.get("/responses/:responseId", async (request, reply) => {

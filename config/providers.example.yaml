@@ -243,6 +243,12 @@ providers:
         capabilities: [image_generation]
         manualOnly: true
         autoEligible: false
+  # Optional async video generation (both disabled by default; no subscription or free-tier
+  # provider currently exposes video generation):
+  # - `google-veo`: enable with GEMINI_VIDEO_ENABLED=true (uses GEMINI_API_KEY +
+  #   GEMINI_VIDEO_MODEL, default veo-3.1-fast-generate-preview, via predictLongRunning).
+  # - `astra-video`: enable with ASTRA_VIDEO_ENABLED=true (requires OPENAI_API_KEY;
+  #   no ChatGPT sign-in video path exists).
   - id: anthropic-api
     type: openai
     description: Direct Anthropic Messages API; explicit requests only

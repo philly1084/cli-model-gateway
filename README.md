@@ -13,6 +13,8 @@ OpenAI-compatible gateway for n8n that exposes:
 - `POST /v1/message` (alias of chat completions)
 - `POST /v1/responses`
 - `POST /v1/images/generations`
+- `POST /v1/videos/generations` (async, disabled by default)
+- `GET /v1/videos/generations/:id` (and alias `GET /v1/videos/:id`)
 - `POST /v1/documents/generations`
 - `POST /v1/files/generations` (alias of document generation)
 - `POST /v1/presentations/generations` (alias of document generation)
@@ -662,6 +664,14 @@ Recommended request shape:
   "style": "vivid"
 }
 ```
+
+## Frontend Video Endpoint
+
+Async OpenAI-style video generation is exposed behind feature flags (all off by default, since none of the current subscription or free-tier providers expose video generation):
+
+- `POST /v1/videos/generations` accepts `{ model, prompt, seconds?, size?, n? }` (`seconds` default `4`, max `GATEWAY_VIDEO_MAX_SECONDS=8`; `size` in `1280x720`, `720x1280`, `1024x1024`; `n=1`) and returns HTTP 202 `{ id, object: "video.generation", status: "queued", model, created_at }`.
+- `GET /v1/videos/generations/:id` (alias `GET /v1/videos/:id`) polls job status (`queued | in_progress | completed | failed`, optional `progress`/`error`, and `data: [{ url, mime, seconds }]` when done). Completed videos are stored in `GATEWAY_MEDIA_DIR` and served at `GET /v1/media/:id` behind `/v1` API key auth; in-memory job records share the same TTL (`GATEWAY_MEDIA_TTL_HOURS`) and cap active jobs at `GATEWAY_VIDEO_MAX_CONCURRENT` (default `2`).
+- Providers: `google-veo` (`GEMINI_VIDEO_ENABLED=true`, `GEMINI_API_KEY`, `GEMINI_VIDEO_MODEL` default `veo-3.1-fast-generate-preview` via Gemini `predictLongRunning`) and `astra-video` (`ASTRA_VIDEO_ENABLED=true`, requires `OPENAI_API_KEY` because no ChatGPT sign-in path exists; returns HTTP 503 `provider_disabled` without it). With both flags off, `POST /v1/videos/generations` returns HTTP 503 `video_generation_disabled` and neither model is listed in `GET /v1/models`.
 
 ## 6) Request Tracing
 

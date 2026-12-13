@@ -1,4 +1,5 @@
 import { loadProviderProfiles, resolveProviderProfile } from "./provider-profiles.js";
+import { isTruthyFlag } from "./media/store.js";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import YAML from "yaml";
@@ -234,6 +235,40 @@ function parseIntegerEnv(name: string, defaultValue: number, minValue: number): 
     throw new Error(`Invalid ${name}: ${raw}`);
   }
   return value;
+}
+
+export const VIDEO_ALLOWED_SIZES = ["1280x720", "720x1280", "1024x1024"] as const;
+export type VideoSize = (typeof VIDEO_ALLOWED_SIZES)[number];
+
+export interface VideoConfig {
+  geminiEnabled: boolean;
+  geminiModel: string;
+  astraEnabled: boolean;
+  astraModel: string;
+  maxSeconds: number;
+  maxConcurrent: number;
+  maxPromptChars: number;
+  pollIntervalMs: number;
+  timeoutMs: number;
+}
+
+function parsePositiveInt(raw: string | undefined, fallback: number): number {
+  const n = Number(raw?.trim());
+  return Number.isInteger(n) && n > 0 ? n : fallback;
+}
+
+export function loadVideoConfig(env: NodeJS.ProcessEnv = process.env): VideoConfig {
+  return {
+    geminiEnabled: isTruthyFlag(env.GEMINI_VIDEO_ENABLED),
+    geminiModel: env.GEMINI_VIDEO_MODEL?.trim() || "veo-3.1-fast-generate-preview",
+    astraEnabled: isTruthyFlag(env.ASTRA_VIDEO_ENABLED),
+    astraModel: env.ASTRA_VIDEO_MODEL?.trim() || "sora-2",
+    maxSeconds: parsePositiveInt(env.GATEWAY_VIDEO_MAX_SECONDS, 8),
+    maxConcurrent: parsePositiveInt(env.GATEWAY_VIDEO_MAX_CONCURRENT, 2),
+    maxPromptChars: parsePositiveInt(env.GATEWAY_VIDEO_MAX_PROMPT_CHARS, 4000),
+    pollIntervalMs: parsePositiveInt(env.GATEWAY_VIDEO_POLL_INTERVAL_MS, 5000),
+    timeoutMs: parsePositiveInt(env.GATEWAY_VIDEO_TIMEOUT_MS, 600_000),
+  };
 }
 
 export function loadEmbeddingsConfig(): AppConfig["embeddings"] {

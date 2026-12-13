@@ -7,6 +7,8 @@ import { agentUiRoutes } from "./agent/routes/ui.js";
 import type { AppConfig, RemoteCliTargetConfig } from "./types";
 import { adminRoutes } from "./routes/admin";
 import { openAiRoutes } from "./routes/openai";
+import { MediaStore } from "./media/store.js";
+import { VideoJobManager } from "./media/video-jobs.js";
 import { providerSessionRoutes } from "./routes/provider-sessions";
 import { remoteAgentRoutes } from "./routes/remote-agents";
 import { codexAgentRoutes } from "./routes/codex-agent";
@@ -88,6 +90,8 @@ export function buildServer(
     remoteCliTargets?: RemoteCliTargetConfig[];
     agentRuntimeFactory?: typeof createAgentRuntime;
     embeddingsFetch?: typeof fetch;
+    mediaStore?: MediaStore;
+    videoFetch?: typeof fetch;
   } = {},
 ) {
   if (config.embeddings) {
@@ -201,6 +205,9 @@ export function buildServer(
     return metrics.export();
   });
 
+  const mediaStore = options.mediaStore ?? new MediaStore();
+  const videoManager = new VideoJobManager({ mediaStore, fetchFn: options.videoFetch });
+
   app.register(openAiRoutes, {
     prefix: "/v1",
     registry,
@@ -208,6 +215,8 @@ export function buildServer(
     defaultReasoningEffort: config.defaultReasoningEffort,
     embeddings: config.embeddings,
     embeddingsFetch: options.embeddingsFetch,
+    mediaStore,
+    videoManager,
   });
 
   app.register(openAiRoutes, {
@@ -217,6 +226,8 @@ export function buildServer(
     defaultReasoningEffort: config.defaultReasoningEffort,
     embeddings: config.embeddings,
     embeddingsFetch: options.embeddingsFetch,
+    mediaStore,
+    videoManager,
   });
 
   app.register(adminRoutes, {
@@ -309,6 +320,8 @@ export function buildServer(
 
       // Clear the rate limit cleanup interval
       clearInterval(rateLimitCleanupInterval);
+      videoManager.close();
+      if (!options.mediaStore) mediaStore.close();
       await remoteAgentManager.close();
       await providerSessionManager.close();
       await remoteCliToolManager.close();
