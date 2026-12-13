@@ -14,7 +14,8 @@ export function validateVideoRequestCaps(input: { prompt: string; seconds?: numb
   const cfg = loadVideoConfig(env);
   if (!input.prompt.trim()) return "prompt is required.";
   if (input.prompt.length > cfg.maxPromptChars) return `prompt exceeds maximum length of ${cfg.maxPromptChars} characters.`;
-  if (input.seconds !== undefined && (input.seconds < 1 || input.seconds > cfg.maxSeconds)) return `seconds must be between 1 and ${cfg.maxSeconds}.`;
+  const seconds = input.seconds ?? 4;
+  if (seconds < 1 || seconds > cfg.maxSeconds) return `seconds must be between 1 and ${cfg.maxSeconds}.`;
   if (input.size !== undefined && !(VIDEO_ALLOWED_SIZES as readonly string[]).includes(input.size)) return `Unsupported size '${input.size}'. Allowed: ${VIDEO_ALLOWED_SIZES.join(", ")}.`;
   if (input.n !== undefined && input.n !== 1) return "n must be 1.";
   return undefined;

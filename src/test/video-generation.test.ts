@@ -7,6 +7,7 @@ import Fastify from "fastify";
 import { ProviderRegistry } from "../providers/registry.js";
 import { openAiRoutes } from "../routes/openai.js";
 import { MediaStore } from "../media/store.js";
+import { generateGoogleVeoVideo, generateAstraVideo } from "../media/video-providers.js";
 import { VideoJobManager } from "../media/video-jobs.js";
 
 const FAKE_MP4 = Buffer.from([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x70, 0x34, 0x32]);
@@ -27,7 +28,7 @@ function withEnv<T>(patch: Record<string, string | undefined>, fn: () => Promise
   });
 }
 
-async function createTestApp(opts: { fetchFn?: typeof fetch; ttlMs?: number; now?: () => number; logChunks?: string[] } = {}) {
+async function createTestApp(opts: { fetchFn?: typeof fetch; ttlMs?: number; timeoutMs?: number; now?: () => number; logChunks?: string[] } = {}) {
   const dir = mkdtempSync(path.join(os.tmpdir(), "gateway-video-test-"));
   const store = new MediaStore({ dir, ttlMs: opts.ttlMs ?? 5000, maxBytes: 1024 * 1024, sweepIntervalMs: 0, now: opts.now });
   const videoManager = new VideoJobManager({
@@ -36,7 +37,7 @@ async function createTestApp(opts: { fetchFn?: typeof fetch; ttlMs?: number; now
     now: opts.now,
     sweepIntervalMs: 0,
     pollIntervalMs: 5,
-    timeoutMs: 5000,
+    timeoutMs: opts.timeoutMs ?? 5000,
   });
   const registry = await ProviderRegistry.create([{
     id: "dummy",
@@ -137,6 +138,11 @@ test("google-veo job lifecycle queued->in_progress->completed, polling alias, me
       }), { status: 200 });
     }
     if (u === "https://generativelanguage.googleapis.com/v1beta/files/veo-1") {
+      assert.equal(init?.redirect, "manual");
+      return Response.redirect("https://storage.googleapis.com/media-test/object", 302);
+    }
+    if (u === "https://storage.googleapis.com/media-test/object") {
+      assert.equal(new Headers(init?.headers).has("x-goog-api-key"), false);
       return new Response(FAKE_MP4, { status: 200, headers: { "content-type": "video/mp4" } });
     }
     throw new Error(`Unexpected fetch URL: ${u}`);
@@ -201,7 +207,7 @@ test("failed video operation transitions to failed with redacted error and never
   const mockFetch = (async () => new Response(JSON.stringify({
     name: "operations/veo-fail",
     done: true,
-    error: { code: 500, message: "Upstream rejected Bearer " + bearer + " ?key=" + apiKey },
+    error: { code: 500, message: "Upstream rejected TOP_SECRET_PROMPT_TEXT Bearer " + bearer + " ?key=" + apiKey },
   }), { status: 200 })) as typeof fetch;
 
   await withEnv({ GEMINI_VIDEO_ENABLED: "true", GEMINI_API_KEY: apiKey }, async () => {
@@ -219,7 +225,7 @@ test("failed video operation transitions to failed with redacted error and never
       assert.equal(failed.status, "failed");
       assert.equal(failed.data, undefined);
       assert.ok(failed.error?.code);
-      assert.match(failed.error.message, /\[redacted\]/);
+      assert.equal(failed.error.message, "Gemini Veo video generation failed.");
       const allLogs = logChunks.join("\n");
       assert.ok(allLogs.includes("Video generation queued."));
       for (const marker of [apiKey, bearer, "TOP_SECRET_PROMPT_TEXT", "vid-k"]) {
@@ -307,6 +313,9 @@ test("video validation caps and max concurrency limit are enforced", async () =>
       assert.equal((await ctx.app.inject({ method: "POST", url: "/v1/videos/generations", headers: HDR, payload: { model: "google-veo", prompt: "a".repeat(4001) } })).statusCode, 400);
       assert.equal((await ctx.app.inject({ method: "POST", url: "/v1/videos/generations", headers: HDR, payload: { model: "unknown-vid", prompt: "x" } })).statusCode, 400);
 
+      process.env.GATEWAY_VIDEO_MAX_SECONDS = "3";
+      assert.equal((await ctx.app.inject({ method: "POST", url: "/v1/videos/generations", headers: HDR, payload: { model: "google-veo", prompt: "x" } })).statusCode, 400);
+      process.env.GATEWAY_VIDEO_MAX_SECONDS = "8";
       const disabledAstra = await ctx.app.inject({ method: "POST", url: "/v1/videos/generations", headers: HDR, payload: { model: "astra-video", prompt: "x" } });
       assert.equal(disabledAstra.statusCode, 503);
       assert.equal(disabledAstra.json().error.code, "provider_disabled");
@@ -334,4 +343,52 @@ test("video validation caps and max concurrency limit are enforced", async () =>
       await ctx.cleanup();
     }
   });
+});
+
+test("a stalled video request aborts and frees the job slot without exposing transport details", async () => {
+  await withEnv({ ASTRA_VIDEO_ENABLED: "true", OPENAI_API_KEY: "fake", GATEWAY_VIDEO_MAX_CONCURRENT: "1" }, async () => {
+    let calls = 0;
+    const fetchFn: typeof fetch = async (_url, init) => {
+      if (++calls > 1) throw Object.assign(new Error("private transport details"), { code: "private" });
+      return new Promise<Response>((_resolve, reject) => {
+        init!.signal!.addEventListener("abort", () => reject(init!.signal!.reason), { once: true });
+      });
+    };
+    const ctx = await createTestApp({ fetchFn, timeoutMs: 50 });
+    try {
+      for (const code of ["video_timeout", "video_generation_failed"]) {
+        const post = await ctx.app.inject({ method: "POST", url: "/v1/videos/generations", headers: HDR, payload: { model: "astra-video", prompt: "test" } });
+        assert.equal(post.statusCode, 202);
+        const failed = await waitForStatus(ctx.app, "/v1/videos/" + post.json().id, new Set(["failed"]));
+        assert.equal(failed.error.code, code);
+        assert.doesNotMatch(failed.error.message, /private/);
+        assert.equal(ctx.videoManager.activeCount(), 0);
+      }
+    } finally { await ctx.cleanup(); }
+  });
+});
+
+test("Veo rejects unrelated download destinations and oversized inline media", async () => {
+  for (const video of [{ uri: "https://unrelated.invalid/video" }, { bytesBase64Encoded: FAKE_MP4.toString("base64") }]) {
+    let calls = 0;
+    await assert.rejects(generateGoogleVeoVideo({
+      prompt: "test", size: "1280x720", seconds: 4, maxBytes: 5, env: { GEMINI_API_KEY: "fake" },
+      fetchFn: async () => {
+        calls++;
+        return Response.json({ done: true, response: { generatedVideos: [{ video }] } });
+      },
+    }), video.uri ? /untrusted/ : /size limit/);
+    assert.equal(calls, 1);
+  }
+});
+
+test("large video downloads cancel before the remaining response is buffered", async () => {
+  let cancelled = false;
+  await assert.rejects(generateAstraVideo({
+    prompt: "test", size: "1280x720", seconds: 4, maxBytes: 5, env: { OPENAI_API_KEY: "fake" },
+    fetchFn: async (_url, init) => init?.method === "POST"
+      ? Response.json({ id: "fake", status: "completed" })
+      : new Response(new ReadableStream({ start(controller) { controller.enqueue(FAKE_MP4); }, cancel() { cancelled = true; } })),
+  }), /size limit/);
+  assert.equal(cancelled, true);
 });

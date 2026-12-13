@@ -2,7 +2,7 @@ import { loadVideoConfig, type VideoSize } from "../config.js";
 import { makeId } from "../utils/ids.js";
 import { UpstreamError } from "../utils/upstream-error.js";
 import type { MediaStore } from "./store.js";
-import { ASTRA_VIDEO_MODEL_ID, GOOGLE_VEO_MODEL_ID, generateAstraVideo, generateGoogleVeoVideo, sanitizeVideoErrorMessage } from "./video-providers.js";
+import { ASTRA_VIDEO_MODEL_ID, GOOGLE_VEO_MODEL_ID, generateAstraVideo, generateGoogleVeoVideo } from "./video-providers.js";
 
 export type VideoJobStatus = "queued" | "in_progress" | "completed" | "failed";
 export interface VideoJobItem { url: string; mime: string; seconds: number; }
@@ -133,7 +133,7 @@ export class VideoJobManager {
     const startedAt = this.now();
     try {
       const providerInput = {
-        prompt, seconds: job.seconds, size: job.size, signal: controller.signal,
+        prompt, maxBytes: this.opts.mediaStore.maxBytes, seconds: job.seconds, size: job.size, signal: controller.signal,
         onProgress: (p: number) => { if (this.jobs.has(job.id)) job.progress = p; },
         fetchFn: this.opts.fetchFn, pollIntervalMs: this.opts.pollIntervalMs, timeoutMs: this.opts.timeoutMs, env: this.opts.env ?? process.env,
       };
@@ -147,13 +147,17 @@ export class VideoJobManager {
       job.status = "completed";
       job.progress = 100;
       job.data = [{ url: `${baseUrl}/v1/media/${stored.id}`, mime: stored.mime, seconds: out.seconds }];
-      job.expiresAtMs = Math.max(job.expiresAtMs, this.now() + this.ttlMs);
+      job.expiresAtMs = stored.expiresAt;
       log?.info({ jobId: job.id, model: job.model, durationMs: this.now() - startedAt, bytes: stored.bytes, seconds: out.seconds, status: "completed" }, "Video generation completed.");
     } catch (error) {
       if (!this.jobs.has(job.id)) return;
-      const code = error instanceof UpstreamError ? error.code : typeof (error as { code?: unknown })?.code === "string" ? String((error as { code: string }).code) : "video_generation_failed";
+      // Raw transport errors can echo prompts, signed URLs or credentials.
+      const timeout = error instanceof Error && error.name === "TimeoutError";
+      const code = error instanceof UpstreamError ? error.code : timeout ? "video_timeout"
+        : (error as { code?: unknown })?.code === "media_too_large" ? "media_too_large" : "video_generation_failed";
       job.status = "failed";
-      job.error = { code, message: sanitizeVideoErrorMessage(error instanceof Error ? error.message : String(error), "Video generation failed.") };
+      job.error = { code, message: error instanceof UpstreamError ? error.message
+        : timeout ? "Video generation timed out." : code === "media_too_large" ? "Video exceeds the media size limit." : "Video generation failed." };
       job.expiresAtMs = Math.max(job.expiresAtMs, this.now() + this.ttlMs);
       log?.warn({ jobId: job.id, model: job.model, durationMs: this.now() - startedAt, code, status: "failed" }, "Video generation failed.");
     } finally {
