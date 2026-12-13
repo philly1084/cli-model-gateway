@@ -1,9 +1,9 @@
-import { spawn, type ChildProcessWithoutNullStreams, type SpawnOptions } from "node:child_process";
-import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import { execFile, spawn, type ChildProcessWithoutNullStreams, type SpawnOptions } from "node:child_process";
+import { mkdtemp, readdir, readFile, rm, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import process from "node:process";
-import { AGY_IMAGE_MODEL_ID, DEFAULT_MEDIA_MAX_BYTES, detectImageMime } from "../media/store.js";
+import { AGY_IMAGE_MODEL_ID, loadImageCaps, detectImageMime } from "../media/store.js";
 import { buildPrompt } from "../utils/prompt.js";
 import { resolveReasoningEffort } from "../utils/reasoning.js";
 
@@ -319,26 +319,40 @@ export async function runAgyLaunch(
   spawnFn: SpawnFn = ((command, args, options) => spawn(command, args, options)) as SpawnFn,
   timeoutMs?: number,
 ): Promise<string> {
+  const grouped = !!timeoutMs && process.platform !== "win32";
   const child = spawnFn(launch.executable, launch.args, {
-    cwd: launch.cwd, env: launch.env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true,
+    cwd: launch.cwd, env: launch.env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, detached: grouped,
   });
   let stdout = "", stderr = "", timedOut = false;
-  let killTimer: ReturnType<typeof setTimeout> | undefined;
-  const timer = timeoutMs && timeoutMs > 0 ? setTimeout(() => {
-    timedOut = true;
-    try { child.kill("SIGTERM"); } catch { /* ignore */ }
-    killTimer = setTimeout(() => { try { child.kill("SIGKILL"); } catch { /* ignore */ } }, 1000);
-    killTimer.unref();
-  }, timeoutMs) : undefined;
-  timer?.unref();
+  // Image launches return a file. Their diagnostics can contain the full prompt.
   child.stdout?.setEncoding("utf8");
-  child.stdout?.on("data", (chunk: string) => { stdout += chunk; });
+  child.stdout?.on("data", (chunk: string) => { if (!timeoutMs) stdout += chunk; });
   child.stderr?.setEncoding("utf8");
-  child.stderr?.on("data", (chunk: string) => { stderr += chunk; });
+  child.stderr?.on("data", (chunk: string) => { if (!timeoutMs) stderr += chunk; });
   const exitCode = await new Promise<number>((resolve, reject) => {
-    const clear = () => { if (timer) clearTimeout(timer); if (killTimer) clearTimeout(killTimer); };
-    child.on("error", (err) => { clear(); reject(err); });
-    child.on("close", (code) => { clear(); resolve(code ?? 1); });
+    let watchdog: ReturnType<typeof setTimeout> | undefined;
+    const timer = timeoutMs && timeoutMs > 0 ? setTimeout(() => {
+      timedOut = true;
+      const forceKill = () => { try { child.kill("SIGKILL"); } catch { /* already exited */ } };
+      watchdog = setTimeout(() => {
+        forceKill();
+        child.stdout?.destroy?.();
+        child.stderr?.destroy?.();
+        child.unref?.();
+        resolve(1);
+      }, 2000);
+      // Kill descendants before the parent disappears and its pipes are orphaned.
+      if (!child.pid) forceKill();
+      else if (grouped) {
+        try { process.kill(-child.pid, "SIGKILL"); } catch { forceKill(); }
+      } else {
+        execFile("taskkill.exe", ["/PID", String(child.pid), "/T", "/F"],
+          { windowsHide: true, timeout: 1500 }, (error) => { if (error) forceKill(); });
+      }
+    }, timeoutMs) : undefined;
+    const clear = () => { clearTimeout(timer); clearTimeout(watchdog); };
+    child.once("error", (err) => { if (!timedOut) { clear(); reject(err); } });
+    child.once("close", (code) => { clear(); resolve(code ?? 1); });
   });
   if (timedOut) throw Object.assign(new Error(`agy command timed out after ${timeoutMs}ms.`), { code: "timeout" });
   if (exitCode !== 0) {
@@ -368,16 +382,17 @@ export function buildAgyImageArgv(options: { prompt: string; size?: string; prin
   return ["-p", buildAgyImagePrompt(options.prompt, options.size), "--dangerously-skip-permissions", "--output-format", "text", "--print-timeout", options.printTimeout?.trim() || DEFAULT_IMAGE_PRINT_TIMEOUT];
 }
 
-async function findGeneratedImageFile(dir: string, depth = 0): Promise<{ bytes: Buffer; mime: string } | null> {
+async function findGeneratedImageFile(dir: string, maxBytes: number, depth = 0): Promise<{ bytes: Buffer; mime: string } | null> {
   if (depth > 2) return null;
   for (const entry of await readdir(dir, { withFileTypes: true })) {
     const fullPath = path.join(dir, entry.name);
     if (entry.isDirectory()) {
-      const nested = await findGeneratedImageFile(fullPath, depth + 1);
+      const nested = await findGeneratedImageFile(fullPath, maxBytes, depth + 1);
       if (nested) return nested;
       continue;
     }
     if (!entry.isFile() || !IMAGE_FILE_EXT.test(entry.name)) continue;
+    if ((await stat(fullPath)).size > maxBytes) throw Object.assign(new Error("Generated image too large."), { code: "media_too_large" });
     const bytes = await readFile(fullPath);
     const mime = detectImageMime(bytes);
     if (bytes.length > 0 && mime && mime !== "image/gif") return { bytes, mime };
@@ -393,7 +408,7 @@ export async function runAgyImageGeneration(opts: {
   if (!prompt) throw Object.assign(new Error("empty_prompt"), { code: "empty_prompt" });
   const printTimeout = opts.printTimeout?.trim() || DEFAULT_IMAGE_PRINT_TIMEOUT;
   const timeoutMs = opts.timeoutMs ?? parseAgyDurationMs(printTimeout, 240_000) + 5000;
-  const maxBytes = opts.maxBytes ?? DEFAULT_MEDIA_MAX_BYTES;
+  const maxBytes = opts.maxBytes ?? loadImageCaps().maxBytes;
   const tempDir = await mkdtemp(path.join(opts.tempBaseDir ?? os.tmpdir(), "agy-image-"));
   try {
     await runAgyLaunch({
@@ -402,12 +417,12 @@ export async function runAgyImageGeneration(opts: {
       cwd: tempDir,
       env: { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: "true" },
     }, opts.spawnFn, timeoutMs);
-    const found = await findGeneratedImageFile(tempDir);
+    const found = await findGeneratedImageFile(tempDir, maxBytes);
     if (!found) throw Object.assign(new Error("agy image generation produced no image file."), { code: "no_image_produced" });
     if (found.bytes.length > maxBytes) throw Object.assign(new Error(`Generated image exceeds maximum allowed size of ${maxBytes} bytes.`), { code: "media_too_large" });
     return { b64_json: found.bytes.toString("base64"), mime: found.mime };
   } finally {
-    await rm(tempDir, { recursive: true, force: true });
+    await rm(tempDir, { recursive: true, force: true, maxRetries: 4 });
   }
 }
 

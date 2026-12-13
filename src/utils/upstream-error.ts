@@ -21,6 +21,7 @@ export function cliModelErrorDetector(patterns?: string[]): (stream: "stdout" | 
         const status = payload.status ?? payload.statusCode ?? payload.error?.status;
         const code = payload.error?.code ?? payload.error?.type;
         const message = payload.error?.message;
+        if (status === 401 || status === 403) continue;
         if (status === 429 || code === "usage_limit_reached" || code === "rate_limit_exceeded" || (typeof message === "string" && isChatGptUsageLimitMessage(message))) {
           return new UpstreamError(429, payload);
         }
@@ -40,11 +41,11 @@ export function cliModelErrorDetector(patterns?: string[]): (stream: "stdout" | 
 }
 
 export function isChatGptUsageLimitMessage(message: string): boolean {
-  return /\bhit your usage limit\b|\busage_limit_reached\b|\bchatgpt\b[^\r\n]{0,120}\b(?:usage|rate)\s+limit\b/i.test(message);
+  return /\b(?:hit|reached|exceeded) your usage limit\b|\busage_limit_reached\b|\b(?:chatgpt\s+)?(?:usage|rate) limit (?:has been |was )?(?:reached|exceeded)\b/i.test(message);
 }
 
 export function extractUsageLimitRetryAfter(message: string): string | undefined {
-  const match = /\b(?:try again|retry|resets?)\s+(at|after|in)\s+([0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?(?:\s*[AP]M)?(?:\s*[A-Z]{2,5})?|\d+\s*(?:seconds?|secs?|minutes?|mins?|hours?|hrs?|days?)|[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9:.+-]+Z?)/i.exec(message);
+  const match = /\b(?:try again|retry|resets?)\s+(at|after|in)\s+([0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?(?:\s*[AP]M)?(?:\s*(?:UTC|GMT|[AECPM][SD]T)\b)?|\d+\s*(?:seconds?|secs?|minutes?|mins?|hours?|hrs?|days?)|[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9:.+-]+Z?)/i.exec(message);
   return match ? `${match[1]!.toLowerCase()} ${match[2]!.trim()}` : undefined;
 }
 

@@ -1359,14 +1359,24 @@ export const openAiRoutes: FastifyPluginAsync<OpenAiRoutesOptions> = async (
     const responseFormat = body.response_format ?? "b64_json";
     const isGeminiDirect = body.model === GEMINI_IMAGE_MODEL_ID;
     const effectiveModel = isGeminiDirect ? GEMINI_IMAGE_MODEL_ID : options.registry.resolvePreferredImageGenerationModel(body.model) ?? body.model;
-    const providerId = isGeminiDirect ? "gemini-api" : options.registry.listModels().find((m) => m.id === effectiveModel)?.providerId ?? "unknown";
+    const logFields = { requestedModel: body.model, effectiveModel, requestedCount: n, promptLength: prompt.length };
+    let providerId = isGeminiDirect ? "gemini-api" : "unknown";
+    let providerCallCount = 0;
+    const imageLog = () => ({
+      ...logFields, provider: providerId, model: effectiveModel, providerCallCount,
+      durationMs: Date.now() - startedAt, bytes: 0,
+    });
 
     try {
+      const models = options.registry.listModels();
+      if (!isGeminiDirect) providerId = models.find((m) => m.id === effectiveModel)?.providerId ?? providerId;
+      if (effectiveModel !== body.model) request.log.info(logFields, "Routed image generation request through preferred model.");
       const images: OpenAiImageItem[] = [];
       const providerResults: ProviderResult[] = [];
       for (let imageIndex = 0; imageIndex < n && images.length < n; imageIndex += 1) {
         if (isGeminiDirect) {
           const generated = await generateGeminiImage({ prompt, fetchFn: options.geminiImageFetch });
+          providerCallCount += generated.model === GEMINI_IMAGE_FALLBACK_MODEL ? 2 : 1;
           images.push({ b64_json: generated.b64_json, revised_prompt: generated.revised_prompt });
           continue;
         }
@@ -1378,9 +1388,11 @@ export const openAiRoutes: FastifyPluginAsync<OpenAiRoutesOptions> = async (
           metadata: { ...(body as Record<string, unknown>), n: 1, requested_count: n, image_index: imageIndex, requested_model: body.model, effective_model: effectiveModel },
         });
         providerResults.push(result);
+        providerCallCount++;
+        if (result.servedModel) providerId = models.find((m) => m.id === result.servedModel)?.providerId ?? providerId;
         const parsedImages = parseImageGenerationsFromResult(result);
         if (parsedImages.length === 0) {
-          request.log.warn({ provider: providerId, model: effectiveModel, durationMs: Date.now() - startedAt, promptLength: prompt.length, bytes: 0, status: "empty_provider_response" }, "Provider returned no parseable image data.");
+          request.log.warn({ ...imageLog(), imageIndex, providerResult: summarizeProviderImageResult(result), status: "empty_provider_response" }, "Provider returned no parseable image data.");
           return sendOpenAiError(reply, 500, "Provider returned no parseable image data.", "provider_error");
         }
         images.push(...parsedImages.slice(0, n - images.length));
@@ -1393,6 +1405,7 @@ export const openAiRoutes: FastifyPluginAsync<OpenAiRoutesOptions> = async (
         if (item.b64_json) {
           const bytes = Buffer.from(item.b64_json, "base64");
           if (bytes.length > caps.maxBytes) {
+            request.log.warn({ ...imageLog(), bytes: bytes.length, status: "media_too_large" }, "Generated image exceeds size limit.");
             return sendOpenAiError(reply, 502, `Generated image exceeds maximum allowed size of ${caps.maxBytes} bytes.`, "provider_error", "media_too_large");
           }
           totalBytes += bytes.length;
@@ -1405,17 +1418,20 @@ export const openAiRoutes: FastifyPluginAsync<OpenAiRoutesOptions> = async (
         outputData.push(item);
       }
 
-      request.log.info({ provider: providerId, model: effectiveModel, requestedModel: body.model, durationMs: Date.now() - startedAt, promptLength: prompt.length, bytes: totalBytes, count: outputData.length, status: "ok" }, "Image generation completed.");
+      request.log.info({
+        ...imageLog(), bytes: totalBytes, count: outputData.length, parsedCount: images.length,
+        returnedCount: outputData.length, images: summarizeImageItemsForLog(outputData), status: "ok",
+      }, "Image generation completed.");
       return {
         created: Math.floor(Date.now() / 1000),
         model: effectiveModel,
         requested_model: body.model,
-        provider_call_count: isGeminiDirect ? n : providerResults.length,
+        provider_call_count: providerCallCount,
         usage: buildResponsesUsage(mergeProviderUsage(providerResults.map((item) => item.usage))),
         data: outputData,
       };
     } catch (error) {
-      request.log.warn({ provider: providerId, model: effectiveModel, requestedModel: body.model, durationMs: Date.now() - startedAt, promptLength: prompt.length, bytes: 0, status: "error" }, "Image generation failed.");
+      request.log.warn({ ...imageLog(), status: "error" }, "Image generation failed.");
       return handleModelError(reply, error);
     }
   });
@@ -2693,7 +2709,7 @@ function summarizeImageItemsForLog(items: OpenAiImageItem[]): Array<Record<strin
   return items.map((item) => ({
     transport: item.b64_json ? "b64_json" : "url",
     b64Length: item.b64_json ? item.b64_json.length : undefined,
-    url: item.url ? summarizeUrlForLog(item.url) : undefined,
+    url: item.url ? "[redacted]" : undefined,
     hasRevisedPrompt: Boolean(item.revised_prompt),
   }));
 }
@@ -2701,131 +2717,11 @@ function summarizeImageItemsForLog(items: OpenAiImageItem[]): Array<Record<strin
 function summarizeProviderImageResult(result: ProviderResult): Record<string, unknown> {
   return {
     finishReason: result.finishReason,
-    outputText: summarizeTextForLog(result.outputText),
+    outputText: { length: result.outputText.length },
     toolCallCount: result.toolCalls.length,
     hasRaw: result.raw !== undefined,
-    raw: summarizeRawImagePayloadForLog(result.raw),
+    raw: { type: Array.isArray(result.raw) ? "array" : typeof result.raw },
   };
-}
-
-function summarizeRawImagePayloadForLog(value: unknown, depth = 0): unknown {
-  if (value === undefined) {
-    return { type: "undefined" };
-  }
-  if (value === null) {
-    return { type: "null" };
-  }
-
-  if (typeof value === "string") {
-    return {
-      type: "string",
-      ...summarizeTextForLog(value),
-    };
-  }
-
-  if (typeof value === "number" || typeof value === "boolean") {
-    return { type: typeof value, value };
-  }
-
-  if (Array.isArray(value)) {
-    return {
-      type: "array",
-      length: value.length,
-      sample: depth >= 3
-        ? undefined
-        : value.slice(0, 3).map((item) => summarizeRawImagePayloadForLog(item, depth + 1)),
-    };
-  }
-
-  if (typeof value !== "object") {
-    return { type: typeof value };
-  }
-
-  const record = value as Record<string, unknown>;
-  const summary: Record<string, unknown> = {
-    type: "object",
-    keys: Object.keys(record).slice(0, 16),
-  };
-
-  if (depth >= 3) {
-    return summary;
-  }
-
-  for (const key of [
-    "data",
-    "images",
-    "image",
-    "inline_data",
-    "inlineData",
-    "output",
-    "outputs",
-    "content",
-    "contentItems",
-    "candidates",
-    "parts",
-    "items",
-    "attachments",
-    "artifact",
-    "artifacts",
-    "file",
-    "files",
-    "result",
-    "url",
-    "image_url",
-    "imageUrl",
-    "b64_json",
-    "b64_data",
-    "base64",
-    "base64_data",
-    "image_base64",
-    "imageBase64",
-    "b64",
-  ]) {
-    if (Object.prototype.hasOwnProperty.call(record, key)) {
-      summary[key] = summarizeRawImagePayloadForLog(record[key], depth + 1);
-    }
-  }
-
-  return summary;
-}
-
-function summarizeTextForLog(value: string): Record<string, unknown> {
-  const trimmed = value.trim();
-  const compact = trimmed.replace(/\s+/g, " ");
-  const looksLikeImageData =
-    /^data:image\/[a-zA-Z0-9.+-]+;base64,/i.test(trimmed) ||
-    normalizeBase64ImageData(trimmed) !== null;
-  const preview = looksLikeImageData
-    ? "<image-data>"
-    : redactImageDataFromLogPreview(compact.slice(0, 240));
-
-  return {
-    length: value.length,
-    preview,
-    redacted: looksLikeImageData || undefined,
-  };
-}
-
-function redactImageDataFromLogPreview(value: string): string {
-  return value
-    .replace(
-      /(data:image\/[a-zA-Z0-9.+-]+;base64,)[A-Za-z0-9+/=]{32,}/gi,
-      "$1<image-data>",
-    )
-    .replace(
-      /("(?:b64_json|base64|b64)"\s*:\s*")[A-Za-z0-9+/=]{32,}/gi,
-      "$1<image-data>",
-    );
-}
-
-function summarizeUrlForLog(value: string): string {
-  try {
-    const url = new URL(value);
-    const queryMarker = url.search ? "?..." : "";
-    return `${url.protocol}//${url.host}${url.pathname}${queryMarker}`;
-  } catch {
-    return value.slice(0, 160);
-  }
 }
 
 function normalizeImageUrlString(value: string): string {

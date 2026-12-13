@@ -8,7 +8,7 @@ export const GEMINI_IMAGE_MODEL_ID = "gemini-flash-image";
 export const ASTRA_IMAGE_ALIAS_ID = "astra-image";
 export const DEFAULT_MEDIA_MAX_BYTES = 10 * 1024 * 1024;
 export const DEFAULT_IMAGE_ALLOWED_SIZES = ["256x256", "512x512", "1024x1024", "1024x1536", "1536x1024", "auto"] as const;
-const VALID_MEDIA_ID = /^[A-Za-z0-9_-]{8,80}$/;
+const VALID_MEDIA_ID = /^img_[a-f0-9]{32}$/;
 
 export const isTruthyFlag = (v: string | undefined): boolean => /^(1|true|yes|on)$/i.test(v?.trim() ?? "");
 export const isAgyImageEnabled = (env = process.env): boolean => isTruthyFlag(env.AGY_IMAGE_ENABLED);
@@ -103,7 +103,7 @@ export class MediaStore {
       const id = entry.slice(0, -5);
       if (!VALID_MEDIA_ID.test(id)) continue;
       const meta = await this.readMeta(id);
-      if (!meta || meta.expiresAt <= current) { await this.remove(id); removed += 1; }
+      if (meta && meta.expiresAt <= current) { await this.remove(id); removed += 1; }
     }
     return removed;
   }
@@ -113,7 +113,7 @@ export class MediaStore {
   private async readMeta(id: string): Promise<StoredMediaMeta | null> {
     try {
       const m = JSON.parse(await readFile(path.join(this.dir, `${id}.json`), "utf8")) as Partial<StoredMediaMeta>;
-      return typeof m.id === "string" && typeof m.mime === "string" && typeof m.bytes === "number" && typeof m.expiresAt === "number" ? (m as StoredMediaMeta) : null;
+      return m.id === id && typeof m.mime === "string" && typeof m.bytes === "number" && typeof m.expiresAt === "number" ? (m as StoredMediaMeta) : null;
     } catch { return null; }
   }
 

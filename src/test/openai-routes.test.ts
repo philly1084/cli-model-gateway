@@ -911,6 +911,7 @@ test("images route fans out multi-image requests into single-image provider call
     const body = response.json() as Record<string, unknown>;
     const data = body.data as Array<Record<string, unknown>>;
     assert.equal(callCount, 3);
+    assert.equal(body.provider_call_count, 3);
     assert.deepEqual(requestedCounts, [1, 1, 1]);
     assert.deepEqual(imageIndexes, [0, 1, 2]);
     assert.deepEqual(

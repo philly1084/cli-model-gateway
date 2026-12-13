@@ -18,9 +18,9 @@ function createRequest(): UnifiedRequest {
   };
 }
 
-function createProvider(script: string): CliProvider {
+function createProvider(script: string, id = "demo-cli"): CliProvider {
   const config: CliProviderConfig = {
-    id: "demo-cli",
+    id,
     type: "cli",
     models: [
       {
@@ -76,6 +76,8 @@ test("CliProvider bounds stalled image generation commands", async () => {
       }),
       /Provider command timed out after 115ms\./,
     );
+    const agy = createProvider("setTimeout(() => process.stdout.write(JSON.stringify({ output_text: 'ok' })), 150)", "agy-subscription");
+    assert.equal((await agy.run({ ...createRequest(), requestKind: "images_generations" })).outputText, "ok");
   } finally {
     if (previous === undefined) {
       delete process.env.CODEX_APPSERVER_IMAGE_NO_PROGRESS_TIMEOUT_MS;

@@ -23,6 +23,7 @@ export interface WorkerListenConfig {
   executable: string;
   workdir?: string;
   printTimeout: string;
+  imageEnabled?: boolean;
 }
 
 export function loadWorkerListenConfig(env: NodeJS.ProcessEnv = process.env): WorkerListenConfig {
@@ -47,6 +48,7 @@ export function loadWorkerListenConfig(env: NodeJS.ProcessEnv = process.env): Wo
     executable: config.executable,
     workdir: config.workdir,
     printTimeout: config.printTimeout,
+    imageEnabled: config.imageEnabled,
   };
 }
 
@@ -87,6 +89,7 @@ export function createAgySubscriptionWorker(config: WorkerListenConfig, deps: Wo
         return;
       }
       if (req.method === "POST" && url.pathname === "/v1/images") {
+        if (!config.imageEnabled) return send(res, 503, { ok: false, error: "provider_disabled" });
         const parsed = JSON.parse(await readBody(req)) as {
           prompt?: unknown;
           size?: unknown;

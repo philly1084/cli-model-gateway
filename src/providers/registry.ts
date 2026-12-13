@@ -1705,13 +1705,17 @@ function roundNumber(value: number, fractionDigits: number): number {
 }
 
 function bindingSupportsImageGeneration(binding: ModelBinding): boolean {
-  return binding.capabilities.includes("image_generation");
+  return bindingSupportsCapability(binding, "image_generation");
 }
 
 function bindingSupportsCapability(
   binding: ModelBinding,
   capability: ModelCapability,
 ): boolean {
+  if (capability === "image_generation") {
+    if (binding.modelId === AGY_IMAGE_MODEL_ID && !isAgyImageEnabled()) return false;
+    if (binding.modelId === GEMINI_IMAGE_MODEL_ID && !isGeminiImageEnabled()) return false;
+  }
   return binding.capabilities.includes(capability);
 }
 
