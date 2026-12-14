@@ -1,5 +1,6 @@
 import type { ChatMessage, ProviderResult, ProviderTokenUsage } from "../types.js";
 import type { ProviderProfile } from "../provider-profiles.js";
+import { mapProviderFinishReason } from "./finish-reason.js";
 import { buildChatUsage, estimateTokensFromText } from "./usage.js";
 
 export const providerFields = new Set(["reasoning", "reasoning_content", "reasoning_details", "provider", "native_finish_reason", "service_tier", "extra_content"]);
@@ -12,8 +13,9 @@ export function stripProviderFields(value: Record<string, unknown>, includeReaso
 }
 
 export function normalizeFinishReason(value: unknown, tools = false): ProviderResult["finishReason"] {
-  if (tools && value === "stop") return "tool_calls";
-  return ["stop", "length", "tool_calls", "content_filter", "error"].includes(String(value)) ? value as ProviderResult["finishReason"] : "stop";
+  const mapped = mapProviderFinishReason(value);
+  if (tools && (mapped === "stop" || mapped === undefined)) return "tool_calls";
+  return mapped ?? "stop";
 }
 
 export function completeUsage(usage: ProviderTokenUsage | undefined, messages: ChatMessage[], text: string): Record<string, unknown> {

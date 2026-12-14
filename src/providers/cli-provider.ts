@@ -26,6 +26,9 @@ import { normalizeProviderUsage } from "../utils/usage";
 import type { Provider } from "./provider";
 import { UpstreamError, cliModelErrorDetector } from "../utils/upstream-error.js";
 import { ProviderFailure } from "../utils/provider-failure.js";
+import { mapProviderFinishReason } from "../utils/finish-reason.js";
+
+export const MAX_CLI_STREAM_BYTES = 32 * 1024 * 1024;
 
 interface JsonContract {
   output_text?: string;
@@ -34,7 +37,7 @@ interface JsonContract {
   reasoning_effort?: unknown;
   reasoning?: unknown;
   tool_calls?: unknown[];
-  finish_reason?: "stop" | "tool_calls" | "length" | "error";
+  finish_reason?: ProviderResult["finishReason"];
   usage?: unknown;
 }
 
@@ -199,7 +202,7 @@ export class CliProvider implements Provider {
         }
 
         bytes += Buffer.byteLength(event.chunk);
-        if (bytes > 2097152) throw new ToolContractError("stream_oversized", bytes);
+        if (bytes > MAX_CLI_STREAM_BYTES) throw new ToolContractError("stream_oversized", bytes);
         pendingStdout += event.chunk;
         let newlineIndex = pendingStdout.indexOf("\n");
         while (newlineIndex !== -1) {
@@ -815,7 +818,9 @@ function normalizeContract(value: unknown): JsonContract {
 
   const source = value as Record<string, unknown>;
   if (source.tool_calls !== undefined && !Array.isArray(source.tool_calls)) throw new ToolContractError("calls_not_bounded_array", source.tool_calls);
-  if (source.finish_reason !== undefined && !["stop","tool_calls","length","error"].includes(String(source.finish_reason))) throw new ToolContractError("finish_reason_invalid", source.finish_reason);
+  const rawFinish = source.finish_reason ?? source.finishReason;
+  const mappedFinish = rawFinish !== undefined ? mapProviderFinishReason(rawFinish) : undefined;
+  if (rawFinish !== undefined && !mappedFinish) throw new ToolContractError("finish_reason_invalid", rawFinish);
   return {
     output_text:
       typeof source.output_text === "string" ? source.output_text : undefined,
@@ -823,13 +828,7 @@ function normalizeContract(value: unknown): JsonContract {
     content: typeof source.content === "string" ? source.content : undefined,
     reasoning: extractReasoningValue(source),
     tool_calls: Array.isArray(source.tool_calls) ? source.tool_calls : undefined,
-    finish_reason:
-      source.finish_reason === "stop" ||
-        source.finish_reason === "tool_calls" ||
-        source.finish_reason === "length" ||
-        source.finish_reason === "error"
-        ? source.finish_reason
-        : undefined,
+    finish_reason: mappedFinish,
     usage: source.usage,
     reasoning_effort: source.reasoning_effort,
   };
@@ -845,8 +844,9 @@ function normalizeSingleToolCall(value: unknown): ProviderToolCall | null {
 }
 
 function normalizeFinishReasonValue(value: unknown): ProviderResult["finishReason"] {
-  if (value !== "stop" && value !== "tool_calls" && value !== "length" && value !== "content_filter" && value !== "error") throw new ToolContractError("finish_reason_invalid", value);
-  return value;
+  const mapped = mapProviderFinishReason(value);
+  if (!mapped) throw new ToolContractError("finish_reason_invalid", value);
+  return mapped;
 }
 
 function extractReasoningValue(record: Record<string, unknown>): unknown {

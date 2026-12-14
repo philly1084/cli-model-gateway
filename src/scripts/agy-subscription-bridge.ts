@@ -5,6 +5,7 @@ import process from "node:process";
 import { buildPrompt } from "../utils/prompt.js";
 import { parseDurationMs } from "../utils/http-timeouts.js";
 import { resolveReasoningEffort } from "../utils/reasoning.js";
+import { mapProviderFinishReason } from "../utils/finish-reason.js";
 
 export type FinishReason = "stop" | "tool_calls" | "length" | "content_filter" | "error";
 
@@ -51,6 +52,16 @@ export interface AgyJsonEnvelope {
   usage?: unknown;
   output_text?: unknown;
   finish_reason?: unknown;
+  finishReason?: unknown;
+  stop_reason?: unknown;
+  stopReason?: unknown;
+  done_reason?: unknown;
+  doneReason?: unknown;
+  incomplete_details?: unknown;
+  candidates?: unknown;
+  choices?: unknown;
+  result?: unknown;
+  metadata?: unknown;
 }
 
 const ALLOWED_MODELS = new Set(["gemini-4-neon", "gemini-4-hydrogen"]);
@@ -266,6 +277,47 @@ function quoteForCmd(value: string): string {
   return `"${value.replace(/"/g, '\\"')}"`;
 }
 
+function resolveAgyFinishReason(envelope: AgyJsonEnvelope, status: string): FinishReason {
+  const candidates: unknown[] = [
+    envelope.finish_reason,
+    envelope.finishReason,
+    envelope.stop_reason,
+    envelope.stopReason,
+    envelope.done_reason,
+    envelope.doneReason,
+  ];
+  if (envelope.incomplete_details && typeof envelope.incomplete_details === "object") {
+    candidates.push((envelope.incomplete_details as Record<string, unknown>).reason);
+  }
+  if (Array.isArray(envelope.candidates) && envelope.candidates[0] && typeof envelope.candidates[0] === "object") {
+    const first = envelope.candidates[0] as Record<string, unknown>;
+    candidates.push(first.finishReason, first.finish_reason);
+  }
+  if (Array.isArray(envelope.choices) && envelope.choices[0] && typeof envelope.choices[0] === "object") {
+    const first = envelope.choices[0] as Record<string, unknown>;
+    candidates.push(first.finish_reason, first.finishReason);
+  }
+  for (const nested of [envelope.result, envelope.metadata]) {
+    if (nested && typeof nested === "object" && !Array.isArray(nested)) {
+      const rec = nested as Record<string, unknown>;
+      candidates.push(rec.finish_reason, rec.finishReason, rec.stop_reason, rec.stopReason);
+    }
+  }
+  for (const candidate of candidates) {
+    const mapped = mapProviderFinishReason(candidate);
+    if (mapped) {
+      return mapped;
+    }
+  }
+  if (status) {
+    const fromStatus = mapProviderFinishReason(status);
+    if (fromStatus === "length" || fromStatus === "content_filter") {
+      return fromStatus;
+    }
+  }
+  return "stop";
+}
+
 export function parseAgyJsonOutput(stdout: string): JsonContract {
   const envelope = extractJsonObject(stdout);
   if (!envelope) {
@@ -275,14 +327,17 @@ export function parseAgyJsonOutput(stdout: string): JsonContract {
   const status = typeof envelope.status === "string" ? envelope.status.trim().toUpperCase() : "";
   const response = typeof envelope.response === "string" ? envelope.response.trim() : "";
   const error = typeof envelope.error === "string" ? envelope.error.trim() : "";
-  if (status && status !== "SUCCESS") {
+  const finishReason = resolveAgyFinishReason(envelope, status);
+  const statusIndicatesTruncation =
+    status !== "" && mapProviderFinishReason(status) === "length";
+  if (status && status !== "SUCCESS" && !statusIndicatesTruncation) {
     throw new Error(error || `agy-subscription run ended with status ${status}.`);
   }
   const text = outputText || response;
   if (!text) {
     throw new Error(error || "agy-subscription received an empty model response.");
   }
-  return { output_text: text, finish_reason: "stop" };
+  return { output_text: text, finish_reason: finishReason };
 }
 
 export function extractJsonObject(text: string): AgyJsonEnvelope | undefined {
@@ -291,6 +346,16 @@ export function extractJsonObject(text: string): AgyJsonEnvelope | undefined {
     return undefined;
   }
   const candidates = [trimmed];
+  const lines = trimmed
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i]!;
+    if (line.startsWith("{") && line.endsWith("}")) {
+      candidates.push(line);
+    }
+  }
   const start = trimmed.indexOf("{");
   const end = trimmed.lastIndexOf("}");
   if (start >= 0 && end > start) {

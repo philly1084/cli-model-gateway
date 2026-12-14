@@ -855,7 +855,7 @@ providers:
         - |
           {
             "contents": [{"parts":[{"text":"{{prompt}}"}]}],
-            "generationConfig": {"temperature":0.7,"maxOutputTokens":2048}
+            "generationConfig": {"temperature":0.7,"maxOutputTokens":65536}
           }
       input: prompt_stdin
       output: text_contract_final_line

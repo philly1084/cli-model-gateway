@@ -992,7 +992,7 @@ test("OpenAiCompatibleProvider parses Kimi K3 thinking and uses a bounded defaul
       tools: [],
     });
 
-    assert.equal(capturedBody.max_tokens, 8192);
+    assert.equal(capturedBody.max_tokens, 32768);
     assert.equal(result.outputText, "K3_OK");
     assert.equal(result.reasoningText, "Check the live state first.");
   } finally {

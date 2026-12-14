@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import process from "node:process";
 import { parseAssistantPayloadText } from "../utils/assistant-output.js";
+import { mapProviderFinishReason } from "../utils/finish-reason.js";
 import { buildPrompt, extractTextContent } from "../utils/prompt.js";
 import { resolveReasoningEffort } from "../utils/reasoning.js";
 import { normalizeToolAlias, normalizeToolName } from "../utils/tools.js";
@@ -438,13 +439,27 @@ function collectFinishReason(value: unknown): FinishReason | undefined {
   }
 
   const record = value as Record<string, unknown>;
-  const candidate = record.finish_reason;
-  return candidate === "stop" ||
-    candidate === "tool_calls" ||
-    candidate === "length" ||
-    candidate === "error"
-    ? candidate
-    : undefined;
+  const directCandidates: unknown[] = [
+    record.finish_reason,
+    record.finishReason,
+    record.stop_reason,
+    record.stopReason,
+  ];
+  if (Array.isArray(record.candidates) && record.candidates[0] && typeof record.candidates[0] === "object") {
+    const first = record.candidates[0] as Record<string, unknown>;
+    directCandidates.push(first.finishReason, first.finish_reason);
+  }
+  if (Array.isArray(record.choices) && record.choices[0] && typeof record.choices[0] === "object") {
+    const first = record.choices[0] as Record<string, unknown>;
+    directCandidates.push(first.finish_reason, first.finishReason);
+  }
+  for (const candidate of directCandidates) {
+    const mapped = mapProviderFinishReason(candidate);
+    if (mapped) {
+      return mapped;
+    }
+  }
+  return undefined;
 }
 
 function collectToolCalls(

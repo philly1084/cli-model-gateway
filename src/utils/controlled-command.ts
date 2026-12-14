@@ -1,6 +1,8 @@
 import { spawn } from "node:child_process";
 import type { ResolvedCommand, CommandStreamEvent } from "./command";
 
+export const MAX_CONTROLLED_COMMAND_BYTES = 32 * 1024 * 1024;
+
 // Each controlled request owns a new POSIX process group. Never signal a shared group.
 export async function* controlledCommand(command: ResolvedCommand, input: string | undefined, signal: AbortSignal, cleanup?: (absent: boolean) => void, detectError?: (stream: "stdout" | "stderr", chunk: string) => Error | undefined): AsyncGenerator<CommandStreamEvent> {
   signal.throwIfAborted();
@@ -20,7 +22,7 @@ export async function* controlledCommand(command: ResolvedCommand, input: string
   child.on("error", error => { failure = error; closed = true; notify(); });
   child.on("close", value => { closed = true; code = value; notify(); });
   for (const stream of ["stdout", "stderr"] as const) child[stream].setEncoding("utf8").on("data", (chunk: string) => {
-    bytes += Buffer.byteLength(chunk); if (bytes > 10 * 1024 * 1024) { overflow = true; stop(); return; }
+    bytes += Buffer.byteLength(chunk); if (bytes > MAX_CONTROLLED_COMMAND_BYTES) { overflow = true; stop(); return; }
     if (!stopping && detectError) { upstreamFailure = detectError(stream, chunk); if (upstreamFailure) { stop(); return; } }
     if (!stopping) queue.push({ stream, chunk }); notify();
   });
@@ -46,7 +48,8 @@ export async function* controlledCommand(command: ResolvedCommand, input: string
   if (signal.aborted) throw Object.assign(Error("Provider execution stopped; remote outcome is uncertain"), { uncertain: true });
   if (upstreamFailure) throw upstreamFailure;
   if (timedOut) throw Object.assign(Error(`Provider command timed out after ${command.timeoutMs}ms.`), { timedOut: true, uncertain: true });
-  if (stopping || overflow) throw Object.assign(Error("Provider execution stopped; remote outcome is uncertain"), { uncertain: true });
+  if (overflow) throw Object.assign(Error(`Provider command output exceeded ${MAX_CONTROLLED_COMMAND_BYTES} bytes.`), { overflow: true, uncertain: true });
+  if (stopping) throw Object.assign(Error("Provider execution stopped; remote outcome is uncertain"), { uncertain: true });
   if (failure) throw failure;
   if (code !== 0) throw Error("Provider command failed");
 }

@@ -1,4 +1,5 @@
 import type { ProviderResult, ProviderToolCall } from "../types";
+import { mapProviderFinishReason } from "./finish-reason.js";
 import { extractTextContent } from "./prompt";
 import { strictToolCalls, strictToolArguments, ToolContractError } from "./tool-contract.js";
 
@@ -397,12 +398,7 @@ function isToolLikeType(value: string): boolean {
 }
 
 function normalizeFinishReason(value: unknown): AssistantFinishReason | undefined {
-  return value === "stop" ||
-    value === "tool_calls" ||
-    value === "length" ||
-    value === "error"
-    ? value
-    : undefined;
+  return mapProviderFinishReason(value);
 }
 
 function isAssistantPlaceholder(value: string): boolean {

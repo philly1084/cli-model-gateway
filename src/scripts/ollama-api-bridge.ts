@@ -1,5 +1,7 @@
 import process from "node:process";
 import { parseAssistantPayloadText } from "../utils/assistant-output.js";
+import { mapProviderFinishReason } from "../utils/finish-reason.js";
+import { withLongFetchTimeout } from "../utils/http-timeouts.js";
 import { extractTextContentOrJson } from "../utils/prompt.js";
 import { resolveReasoningEffort } from "../utils/reasoning.js";
 import { normalizeToolAlias, normalizeToolName } from "../utils/tools.js";
@@ -270,16 +272,22 @@ async function requestOllamaJson(
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
-    const response = await fetch(url, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Accept: "application/json",
-        ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
-      },
-      body: JSON.stringify(body),
-      signal: controller.signal,
-    });
+    const response = await fetch(
+      url,
+      withLongFetchTimeout(
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "application/json",
+            ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+          },
+          body: JSON.stringify(body),
+          signal: controller.signal,
+        },
+        timeoutMs,
+      ),
+    );
 
     const text = await response.text();
     if (!response.ok) {
@@ -528,15 +536,15 @@ function normalizeOllamaToolCalls(
 }
 
 function normalizeFinishReason(doneReason: unknown, hasToolCalls: boolean): FinishReason {
-  if (hasToolCalls) {
-    return "tool_calls";
-  }
-
-  if (doneReason === "length") {
+  const mapped = mapProviderFinishReason(doneReason);
+  if (mapped === "length") {
     return "length";
   }
-  if (doneReason === "error") {
+  if (mapped === "error") {
     return "error";
+  }
+  if (hasToolCalls) {
+    return "tool_calls";
   }
 
   return "stop";
@@ -553,7 +561,7 @@ function buildOllamaOptions(metadata: Record<string, unknown> | null): Record<st
     { target: "num_ctx", metadataKeys: ["num_ctx"], envKey: "OLLAMA_NUM_CTX", integer: true },
     {
       target: "num_predict",
-      metadataKeys: ["num_predict", "max_tokens"],
+      metadataKeys: ["num_predict", "max_tokens", "max_completion_tokens", "max_output_tokens"],
       envKey: "OLLAMA_NUM_PREDICT",
       integer: true,
     },
