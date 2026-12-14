@@ -1,8 +1,17 @@
 import { returnedReasoningEffort } from "./reasoning.js";
 import type { ProviderProfile } from "../provider-profiles.js";
 import type { ProviderStreamEvent, ProviderToolCall, ProviderResult } from "../types";
+import { mapProviderFinishReason } from "./finish-reason.js";
 import { normalizeProviderUsage } from "./usage";
 import { UpstreamError } from "./upstream-error.js";
+
+// Site-size HTML generations with extended reasoning can easily produce 30k-100k
+// single-token SSE JSON envelopes (~300 bytes/token -> 10-30 MiB on the wire) and
+// >256 KiB of HTML text. Keep stream decoding bounded while accommodating full builds.
+export const MAX_OPENAI_STREAM_TEXT_CHARS = 2 * 1024 * 1024;
+export const MAX_OPENAI_STREAM_REASONING_CHARS = 2 * 1024 * 1024;
+export const MAX_OPENAI_STREAM_LINE_CHARS = 2 * 1024 * 1024;
+export const MAX_OPENAI_STREAM_BYTES = 32 * 1024 * 1024;
 
 const object = (value: unknown): Record<string, unknown> => {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw Error("Invalid provider stream object");
@@ -39,11 +48,13 @@ export async function* parseOpenAiStream(response: Response, signal: AbortSignal
     const choice = object(chunk.choices[0]);
     if (choice.index !== undefined && choice.index !== 0) throw Error("Multiple provider choices unsupported");
     const delta = object(choice.delta ?? {});
+    const rawFinishReason = choice.finish_reason ?? choice.finishReason;
     if (finish) {
       if (quirks?.duplicate_finish_trailer === false) throw Error("Duplicate provider finish");
       // OpenRouter repeats the terminal choice on its usage trailer. Accept only
       // an identical finish with no additional output or tool fragments.
-      const repeatedFinish = choice.finish_reason === "stop" && calls.length ? "tool_calls" : choice.finish_reason;
+      const mappedRepeated = mapProviderFinishReason(rawFinishReason);
+      const repeatedFinish = mappedRepeated === "stop" && calls.length ? "tool_calls" : mappedRepeated;
       if (repeatedFinish !== finish || Object.entries(delta).some(([key, value]) =>
         key === "role" ? value !== "assistant" : value != null && value !== "")) {
         throw Error("Unexpected provider data after finish");
@@ -51,14 +62,14 @@ export async function* parseOpenAiStream(response: Response, signal: AbortSignal
       return;
     }
     if (delta.content != null) {
-      if (typeof delta.content !== "string" || text.length + delta.content.length > 262144) throw Error("Invalid or oversized provider text");
+      if (typeof delta.content !== "string" || text.length + delta.content.length > MAX_OPENAI_STREAM_TEXT_CHARS) throw Error("Invalid or oversized provider text");
       text += delta.content; if (delta.content) yield { type: "output_text_delta", delta: delta.content };
     }
     // Preserve DeepSeek's established reasoning_content contract; vendor reasoning
     // and reasoning_details are opaque extensions, not assistant content.
     const thought = delta.reasoning_content;
     if (thought != null) {
-      if (typeof thought !== "string" || reasoning.length + thought.length > 262144) throw Error("Invalid or oversized provider reasoning");
+      if (typeof thought !== "string" || reasoning.length + thought.length > MAX_OPENAI_STREAM_REASONING_CHARS) throw Error("Invalid or oversized provider reasoning");
       reasoning += thought; if (thought) yield { type: "reasoning_delta", delta: thought };
     }
     if (delta.tool_calls !== undefined) {
@@ -102,10 +113,11 @@ export async function* parseOpenAiStream(response: Response, signal: AbortSignal
         if (call.id.length > 128 || call.name.length > 128 || call.arguments.length > 65536) throw Error("Provider tool exceeds limit");
       }
     }
-    if (choice.finish_reason != null) {
-      if (choice.finish_reason === "error") throw new UpstreamError();
-      if (!["stop", "tool_calls", "length", "content_filter"].includes(String(choice.finish_reason))) throw Error("Provider stream failed");
-      finish = choice.finish_reason === "stop" && calls.length ? "tool_calls" : choice.finish_reason as ProviderResult["finishReason"];
+    if (rawFinishReason != null) {
+      const mappedFinish = mapProviderFinishReason(rawFinishReason);
+      if (mappedFinish === "error") throw new UpstreamError();
+      if (!mappedFinish) throw Error("Provider stream failed");
+      finish = mappedFinish === "stop" && calls.length ? "tool_calls" : mappedFinish;
       if (calls.length && finish !== "tool_calls") throw Error("Incomplete provider tool call");
       if (!calls.length && finish === "tool_calls") throw Error("Missing provider tool call");
     }
@@ -120,7 +132,7 @@ export async function* parseOpenAiStream(response: Response, signal: AbortSignal
         if (data.length) yield* event(data.join("\n"));
         break;
       }
-      bytes += chunk.value.byteLength; if (bytes > 2097152) throw Error("Provider stream exceeds limit");
+      bytes += chunk.value.byteLength; if (bytes > MAX_OPENAI_STREAM_BYTES) throw Error("Provider stream exceeds limit");
       pending += decoder.decode(chunk.value, { stream: true });
       let at: number;
       while ((at = pending.indexOf("\n")) >= 0) {
@@ -129,7 +141,7 @@ export async function* parseOpenAiStream(response: Response, signal: AbortSignal
         else if (line.startsWith("data:")) data.push(line.slice(5).replace(/^ /, ""));
         else if (line.startsWith("event:")) eventType = line.slice(6).trim();
       }
-      if (pending.length > 262144) throw Error("Provider SSE line exceeds limit");
+      if (pending.length > MAX_OPENAI_STREAM_LINE_CHARS) throw Error("Provider SSE line exceeds limit");
       if (done) break;
     }
     if (!done || !finish) throw Error("Incomplete provider stream");

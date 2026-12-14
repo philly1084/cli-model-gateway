@@ -112,6 +112,7 @@ interface StoredResponseRecord {
   inputItems: StoredResponseInputItem[];
   outputItems: StoredResponseOutputItem[];
   outputText: string;
+  finishReason?: ProviderResult["finishReason"];
   usage?: ProviderResult["usage"];
 }
 
@@ -466,12 +467,14 @@ function storeResponseRecord(record: StoredResponseRecord): StoredResponseRecord
 function buildStoredResponse(
   record: StoredResponseRecord,
 ): Record<string, unknown> {
+  const truncated = record.finishReason === "length";
   return {
     id: record.id,
     object: "response",
     created_at: record.createdAt,
     completed_at: record.completedAt,
-    status: "completed",
+    status: truncated ? "incomplete" : "completed",
+    ...(truncated ? { incomplete_details: { reason: "max_output_tokens" } } : {}),
     model: record.model,
     conversation: {
       id: record.conversationId,
@@ -1245,6 +1248,24 @@ export const openAiRoutes: FastifyPluginAsync<OpenAiRoutesOptions> = async (
           keepalive?.stop();
           if (reply.raw.destroyed) return reply;
           await beginResponseStream();
+          if (error instanceof ProviderFailure && error.code === "output_truncated") {
+            await writeResponseStreamEvent({
+              type: "response.incomplete",
+              response: {
+                id: responseId,
+                object: "response",
+                created_at: createdAt,
+                status: "incomplete",
+                incomplete_details: { reason: "max_output_tokens" },
+                model: body.model,
+                previous_response_id: previousResponseId,
+                conversation: {
+                  id: conversationId,
+                },
+                output_text: streamedResult.outputText,
+              },
+            });
+          }
           await writeResponseStreamEvent({
             type: "error",
             object: "error",
@@ -1291,6 +1312,7 @@ export const openAiRoutes: FastifyPluginAsync<OpenAiRoutesOptions> = async (
           inputItems,
           outputItems,
           outputText: streamedResult.outputText,
+          finishReason: streamedResult.finishReason,
           usage: streamedResult.usage,
         });
         const responsePayload = buildStoredResponse(storedResponse);
@@ -1347,6 +1369,7 @@ export const openAiRoutes: FastifyPluginAsync<OpenAiRoutesOptions> = async (
         inputItems,
         outputItems,
         outputText: result.outputText,
+        finishReason: result.finishReason,
         usage: result.usage,
       });
       const responsePayload = buildStoredResponse(storedResponse);
@@ -1354,11 +1377,13 @@ export const openAiRoutes: FastifyPluginAsync<OpenAiRoutesOptions> = async (
       if (isStream) {
         startSseStream(reply);
 
+        const truncated = result.finishReason === "length";
         const chunkData = {
           id: responseId,
           object: "response.chunk",
           created_at: createdAt,
-          status: "completed",
+          status: truncated ? "incomplete" : "completed",
+          ...(truncated ? { incomplete_details: { reason: "max_output_tokens" } } : {}),
           model: returnedModel,
           previous_response_id: previousResponseId,
           conversation: {
@@ -1368,7 +1393,7 @@ export const openAiRoutes: FastifyPluginAsync<OpenAiRoutesOptions> = async (
           output: outputItems,
         };
 
-        reply.raw.write(`data: ${JSON.stringify(chunkData)}\n\n`);
+        await writeSseData(reply, chunkData);
         reply.raw.write("data: [DONE]\n\n");
         reply.raw.end();
         return reply;
@@ -1770,6 +1795,9 @@ async function handleChatCompletionsRequest(
     }
   }
 
+  const streamRespId = makeId("chatcmpl");
+  const streamCreated = Math.floor(Date.now() / 1000);
+  let streamServedModel = body.model;
   try {
     const reasoningEffort = resolveReasoningEffort(body, defaultReasoningEffort);
     const runRequest = {
@@ -1784,8 +1812,8 @@ async function handleChatCompletionsRequest(
     };
 
     if (isStream && registry.canStreamModel(body.model)) {
-      const respId = makeId("chatcmpl");
-      const created = Math.floor(Date.now() / 1000);
+      const respId = streamRespId;
+      const created = streamCreated;
       let servedModel = body.model;
       let started = false;
       let terminal = false;
@@ -1816,6 +1844,7 @@ async function handleChatCompletionsRequest(
           if (terminal) throw Error("Provider data after terminal event");
           if (!started) {
             servedModel = event.resolvedModel ?? body.model;
+            streamServedModel = servedModel;
             const servedRouteModel = event.servedModel ?? body.model;
             content = new ContentNormalizer(event.normalization ?? registry.getProfileForModel?.(servedModel)?.normalization);
             setReasoningReceiptHeader(reply, event.reasoningEffortReceipt, true);
@@ -1970,12 +1999,21 @@ async function handleChatCompletionsRequest(
         reply,
         error instanceof ToolContractError
           ? error.code
-          : error instanceof ProviderFailure && error.code === "upstream_timeout"
+          : error instanceof ProviderFailure && (error.code === "upstream_timeout" || error.code === "output_truncated")
             ? error.code
             : "upstream_stream_failed",
       );
       if (!reply.raw.destroyed && !reply.raw.writableEnded) {
         try {
+          if (error instanceof ProviderFailure && error.code === "output_truncated") {
+            await writeSseData(reply, {
+              id: streamRespId,
+              object: "chat.completion.chunk",
+              created: streamCreated,
+              model: streamServedModel,
+              choices: [{ index: 0, delta: {}, finish_reason: "length" }],
+            });
+          }
           await writeSseData(reply, {
             ...(error instanceof ToolContractError
               ? toolContractErrorPayload(error)
@@ -1983,13 +2021,19 @@ async function handleChatCompletionsRequest(
                 ? gatewayError(error.message, "provider_error", error.code)
                 : error instanceof ProviderFailure && error.code === "upstream_timeout"
                   ? gatewayError(error.message, "upstream_stream_failed", error.code)
-                  : gatewayError(
-                      "Upstream stream failed.",
-                      "upstream_stream_failed",
-                      error instanceof UpstreamError || error instanceof ProviderFailure
-                        ? error.code
-                        : "upstream_stream_failed",
-                    )),
+                  : error instanceof ProviderFailure && error.code === "output_truncated"
+                    ? gatewayError(
+                        "Provider output truncated (finish_reason=length).",
+                        "upstream_stream_failed",
+                        error.code,
+                      )
+                    : gatewayError(
+                        "Upstream stream failed.",
+                        "upstream_stream_failed",
+                        error instanceof UpstreamError || error instanceof ProviderFailure
+                          ? error.code
+                          : "upstream_stream_failed",
+                      )),
           });
           reply.raw.write("data: [DONE]\n\n");
         reply.raw.end();

@@ -1,4 +1,5 @@
 import type { ProviderResult } from "../types.js";
+import { isLengthFinishReason } from "./finish-reason.js";
 
 export const finishReasons = ["stop", "length", "tool_calls", "content_filter", "absent", "other"] as const;
 export type SafeFinishReason = typeof finishReasons[number];
@@ -51,8 +52,26 @@ export function tokenCount(value: unknown): number | undefined {
 export function rejectTruncatedPayload(payload: unknown): void {
   if (!payload || typeof payload !== "object") return;
   const p = payload as Record<string, unknown>;
-  const choice = Array.isArray(p.choices) ? p.choices[0] as { finish_reason?: unknown } | undefined : undefined;
-  if (choice?.finish_reason !== "length" && p.stop_reason !== "max_tokens") return;
+  const choice = Array.isArray(p.choices)
+    ? p.choices[0] as { finish_reason?: unknown; finishReason?: unknown } | undefined
+    : undefined;
+  const candidate = Array.isArray(p.candidates)
+    ? p.candidates[0] as { finishReason?: unknown; finish_reason?: unknown } | undefined
+    : undefined;
+  const incompleteDetails = p.incomplete_details && typeof p.incomplete_details === "object"
+    ? p.incomplete_details as { reason?: unknown }
+    : undefined;
+  const truncated =
+    isLengthFinishReason(choice?.finish_reason) ||
+    isLengthFinishReason(choice?.finishReason) ||
+    isLengthFinishReason(candidate?.finishReason) ||
+    isLengthFinishReason(candidate?.finish_reason) ||
+    isLengthFinishReason(p.stop_reason) ||
+    isLengthFinishReason(p.stopReason) ||
+    isLengthFinishReason(p.finish_reason) ||
+    isLengthFinishReason(p.finishReason) ||
+    (p.status === "incomplete" && isLengthFinishReason(incompleteDetails?.reason));
+  if (!truncated) return;
   const usage = p.usage as Record<string, unknown> | undefined;
   throw new ProviderFailure("output_truncated", { finishReason: "length", usage: {
     inputTokens: tokenCount(usage?.prompt_tokens ?? usage?.input_tokens),

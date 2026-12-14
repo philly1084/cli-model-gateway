@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { parseOpenAiStream } from "../utils/openai-stream";
+import { MAX_OPENAI_STREAM_TEXT_CHARS, parseOpenAiStream } from "../utils/openai-stream";
 import { OpenAiCompatibleProvider } from "../providers/openai-compatible-provider";
 import type { ProviderStreamEvent, UnifiedRequest } from "../types";
 const sse = (x: unknown) => `data: ${typeof x === "string" ? x : JSON.stringify(x)}\r\n\r\n`;
@@ -43,7 +43,7 @@ for (const [name, trailer] of Object.entries({
 test("duplicate finish still requires DONE", async () => {
   await assert.rejects(parse(sse(delta({ content: "answer" }, "stop")) + sse(delta({ content: "", role: "assistant", reasoning: null }, "stop"))));
 });
-for (const [name, source] of Object.entries({ missing_done: sse(delta({ content: 'partial' }, 'stop')), missing_finish: sse(delta({ content: 'partial' })) + sse('[DONE]'), upstream_error: sse({ error: { message: 'not forwarded' } }), changed_model: sse(delta({ content: 'a' })) + sse({ ...delta({ content: 'b' }), model: 'other' }), invalid_json: 'data: {\n\n', oversized: sse(delta({ content: 'x'.repeat(262145) })), unfinished_tool: sse(delta({ tool_calls: [{ index: 0, id: 'c', function: { name: 'x', arguments: '{' } }] }, 'tool_calls')) + sse('[DONE]') })) {
+for (const [name, source] of Object.entries({ missing_done: sse(delta({ content: 'partial' }, 'stop')), missing_finish: sse(delta({ content: 'partial' })) + sse('[DONE]'), upstream_error: sse({ error: { message: 'not forwarded' } }), changed_model: sse(delta({ content: 'a' })) + sse({ ...delta({ content: 'b' }), model: 'other' }), invalid_json: 'data: {\n\n', oversized: sse(delta({ content: 'x'.repeat(MAX_OPENAI_STREAM_TEXT_CHARS + 1) })), unfinished_tool: sse(delta({ tool_calls: [{ index: 0, id: 'c', function: { name: 'x', arguments: '{' } }] }, 'tool_calls')) + sse('[DONE]') })) {
   test(`stream rejects ${name} without releasing tools`, async () => { const events: ProviderStreamEvent[] = []; await assert.rejects(async () => { for await (const e of parseOpenAiStream(response(source, 2048), new AbortController().signal)) events.push(e); }); assert.equal(events.some(e => e.type === 'tool_call' || e.type === 'done'), false); });
 }
 test("abort cancels blocked upstream body promptly", async () => { let cancelled = false; const controller = new AbortController(); const r = new Response(new ReadableStream({ cancel() { cancelled = true; } }), { headers: { 'content-type': 'text/event-stream' } }); const task = collect(parseOpenAiStream(r, controller.signal)); controller.abort(); await assert.rejects(task); assert.equal(cancelled, true); });

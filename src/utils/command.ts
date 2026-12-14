@@ -58,6 +58,8 @@ export function resolveCommand(
   };
 }
 
+export const MAX_COMMAND_OUTPUT_BYTES = 32 * 1024 * 1024; // 32 MiB cap per command stream
+
 export async function runCommand(
   command: ResolvedCommand,
   stdinData?: string,
@@ -70,7 +72,7 @@ export async function runCommand(
     for await (const event of controlledCommand(command, stdinData, signal, cleanup, detectError)) { if (event.stream === "stdout") stdout += event.chunk; else stderr += event.chunk; }
     return { stdout, stderr, exitCode: 0, signal: null, timedOut: false };
   }
-  const MAX_OUTPUT_BYTES = 10 * 1024 * 1024; // 10MB cap per stream
+  const MAX_OUTPUT_BYTES = MAX_COMMAND_OUTPUT_BYTES;
 
   return await new Promise<CommandOutput>((resolve, reject) => {
     const child = spawn(command.executable, command.args, {
@@ -86,6 +88,9 @@ export async function runCommand(
     let stderr = "";
     let finished = false;
     let timedOut = false;
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let stdoutOverflow = false;
     let upstreamFailure: Error | undefined;
     let sigkillTimer: ReturnType<typeof setTimeout> | undefined;
     const inspect = (stream: "stdout" | "stderr", chunk: string) => {
@@ -109,14 +114,23 @@ export async function runCommand(
 
     child.stdout.on("data", (chunk: string) => {
       inspect("stdout", chunk);
-      if (stdout.length < MAX_OUTPUT_BYTES) {
+      const chunkBytes = Buffer.byteLength(chunk, "utf8");
+      if (stdoutBytes + chunkBytes <= MAX_OUTPUT_BYTES) {
+        stdoutBytes += chunkBytes;
         stdout += chunk;
+      } else if (!stdoutOverflow) {
+        stdoutOverflow = true;
+        clearTimeout(timer);
+        child.kill("SIGTERM");
+        sigkillTimer = setTimeout(() => child.kill("SIGKILL"), 1000);
       }
     });
 
     child.stderr.on("data", (chunk: string) => {
       inspect("stderr", chunk);
-      if (stderr.length < MAX_OUTPUT_BYTES) {
+      const chunkBytes = Buffer.byteLength(chunk, "utf8");
+      if (stderrBytes + chunkBytes <= MAX_OUTPUT_BYTES) {
+        stderrBytes += chunkBytes;
         stderr += chunk;
       }
     });
@@ -140,6 +154,7 @@ export async function runCommand(
       clearTimeout(timer);
       if (sigkillTimer) clearTimeout(sigkillTimer);
       if (upstreamFailure) { reject(upstreamFailure); return; }
+      if (stdoutOverflow) { reject(new Error(`Provider command stdout exceeded ${MAX_OUTPUT_BYTES} bytes.`)); return; }
       resolve({
         stdout,
         stderr,
@@ -167,7 +182,7 @@ export async function* runCommandStream(
   detectError?: (stream: "stdout" | "stderr", chunk: string) => Error | undefined,
 ): AsyncGenerator<CommandStreamEvent, void, void> {
   if (requestSignal) { yield* controlledCommand(command, stdinData, requestSignal, cleanup, detectError); return; }
-  const MAX_OUTPUT_BYTES = 10 * 1024 * 1024; // 10MB cap per stream
+  const MAX_OUTPUT_BYTES = MAX_COMMAND_OUTPUT_BYTES;
   const child = spawn(command.executable, command.args, {
     env: {
       ...process.env,

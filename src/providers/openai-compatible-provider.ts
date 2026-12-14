@@ -27,9 +27,12 @@ import { normalizeProviderUsage } from "../utils/usage";
 import { UpstreamError, hasUpstreamError } from "../utils/upstream-error.js";
 import { ProviderFailure, rejectTruncatedPayload } from "../utils/provider-failure.js";
 import { isFetchTimeoutError, withLongFetchTimeout } from "../utils/http-timeouts.js";
+import { mapProviderFinishReason } from "../utils/finish-reason.js";
 
 const DEFAULT_TIMEOUT_MS = 240000;
-const DEFAULT_KIMI_CODE_MAX_TOKENS = 8192;
+const DEFAULT_KIMI_CODE_MAX_TOKENS = 32768;
+const DEEPSEEK_DEFAULT_OUTPUT_LIMIT = 65536;
+const DEEPSEEK_LEGACY_CHAT_OUTPUT_LIMIT = 8192;
 const DEFAULT_DISCOVERY_EXCLUDES = [
   "*whisper*",
   "*transcribe*",
@@ -284,6 +287,7 @@ export class OpenAiCompatibleProvider implements Provider {
     }
 
     applyGemini4ChatBody(body, this.config.baseUrl, providerModel, request);
+    applyDeepSeekOutputLimit(body, this.config.baseUrl, providerModel, metadata);
     return body;
   }
 
@@ -718,7 +722,10 @@ function parseChatCompletionResponse(payload: unknown): ProviderResult {
     : undefined;
 
   const toolCalls = normalizeApiToolCalls(message?.tool_calls);
-  const finishReason = normalizeFinishReason(choice.finish_reason, toolCalls.length > 0);
+  const finishReason = normalizeFinishReason(
+    choice.finish_reason ?? choice.finishReason,
+    toolCalls.length > 0,
+  );
   const reasoningContent = extractResponseReasoningContent(payload, choice, message);
 
   return normalizeNativeAssistantResult({
@@ -765,6 +772,32 @@ function isGroqBaseUrl(baseUrl: string): boolean {
 
 function isDeepSeekBaseUrl(baseUrl: string): boolean {
   return /api\.deepseek\.com/i.test(baseUrl);
+}
+
+function isLegacyDeepSeekChatModel(providerModel: string): boolean {
+  const normalized = providerModel.trim().toLowerCase();
+  return normalized === "deepseek-chat" || normalized === "deepseek-coder";
+}
+
+function applyDeepSeekOutputLimit(
+  body: Record<string, unknown>,
+  baseUrl: string,
+  providerModel: string,
+  metadata: UnifiedRequest["metadata"],
+): void {
+  if (!isDeepSeekBaseUrl(baseUrl)) return;
+  // DeepSeek's API expects `max_tokens` (not `max_completion_tokens`) and falls
+  // back to a low server-side default (4096) when omitted.
+  const requested = readOutputLimit(metadata);
+  delete body.max_completion_tokens;
+  delete body.max_output_tokens;
+  if (requested !== undefined) {
+    body.max_tokens = requested;
+    return;
+  }
+  body.max_tokens = isLegacyDeepSeekChatModel(providerModel)
+    ? DEEPSEEK_LEGACY_CHAT_OUTPUT_LIMIT
+    : DEEPSEEK_DEFAULT_OUTPUT_LIMIT;
 }
 
 const GEMINI4_SYNC_OUTPUT_LIMIT = 65536;
@@ -1117,14 +1150,9 @@ function normalizeAnthropicStopReason(
   value: unknown,
   hasToolCalls: boolean,
 ): ProviderResult["finishReason"] {
-  if (value === "tool_use") {
-    return "tool_calls";
-  }
-  if (value === "max_tokens") {
-    return "length";
-  }
-  if (value === "end_turn" || value === "stop_sequence") {
-    return hasToolCalls ? "tool_calls" : "stop";
+  const mapped = mapProviderFinishReason(value);
+  if (mapped === "tool_calls" || mapped === "length" || mapped === "content_filter" || mapped === "error") {
+    return mapped;
   }
   return hasToolCalls ? "tool_calls" : "stop";
 }
@@ -1301,14 +1329,9 @@ function normalizeFinishReason(
   value: unknown,
   hasToolCalls: boolean,
 ): ProviderResult["finishReason"] {
-  if (
-    value === "stop" ||
-    value === "tool_calls" ||
-    value === "length" ||
-    value === "content_filter" ||
-    value === "error"
-  ) {
-    return value;
+  const mapped = mapProviderFinishReason(value);
+  if (mapped) {
+    return mapped === "stop" && hasToolCalls ? "tool_calls" : mapped;
   }
 
   return hasToolCalls ? "tool_calls" : "stop";
