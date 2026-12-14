@@ -8,8 +8,11 @@ metadata:
     traefik.ingress.kubernetes.io/router.entrypoints: websecure
     traefik.ingress.kubernetes.io/router.tls: "true"
     traefik.ingress.kubernetes.io/router.priority: "100"
-    traefik.ingress.kubernetes.io/proxy-read-timeout: "300"
-    traefik.ingress.kubernetes.io/proxy-send-timeout: "300"
+    # Allow 15+ minute HTML generation requests on long-running providers (Neon, DeepSeek).
+    # Note: Traefik v2/v3 may require matching ServersTransport forwardingTimeouts.responseHeaderTimeout
+    # and entryPoint transport.respondingTimeouts on the cluster in addition to these Ingress annotations.
+    traefik.ingress.kubernetes.io/proxy-read-timeout: "1200"
+    traefik.ingress.kubernetes.io/proxy-send-timeout: "1200"
 spec:
   ingressClassName: traefik
   tls:

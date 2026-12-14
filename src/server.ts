@@ -206,6 +206,7 @@ export function buildServer(
     registry,
     n8nApiKeys: config.n8nApiKeys,
     defaultReasoningEffort: config.defaultReasoningEffort,
+    sseKeepaliveIntervalMs: config.sseKeepaliveIntervalMs,
     embeddings: config.embeddings,
     embeddingsFetch: options.embeddingsFetch,
   });
@@ -215,6 +216,7 @@ export function buildServer(
     registry,
     n8nApiKeys: config.n8nApiKeys,
     defaultReasoningEffort: config.defaultReasoningEffort,
+    sseKeepaliveIntervalMs: config.sseKeepaliveIntervalMs,
     embeddings: config.embeddings,
     embeddingsFetch: options.embeddingsFetch,
   });

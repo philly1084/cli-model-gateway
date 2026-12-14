@@ -520,6 +520,7 @@ function resolveReturnedModel(requestedModel: string, result?: ProviderResult): 
 }
 
 function setServingHeaders(reply: FastifyReply, requested: string, served: string, stream: boolean): void {
+  if (stream && reply.raw.headersSent) return;
   const headers = { "x-gateway-served-model": served, "x-gateway-fallback": String(served !== requested) };
   for (const [key, value] of Object.entries(headers)) {
     if (stream) reply.raw.setHeader(key, value); else reply.header(key, value);
@@ -532,7 +533,75 @@ function setReasoningReceiptHeader(reply: FastifyReply, receipt: ReasoningEffort
   else reply.header("x-reasoning-effort-receipt", JSON.stringify(receipt));
 }
 
+const DEFAULT_SSE_KEEPALIVE_INTERVAL_MS = 15_000;
+
+interface SseKeepaliveController {
+  touch(): void;
+  stop(): void;
+}
+
+function createSseKeepalive(
+  reply: FastifyReply,
+  intervalMs: number,
+  ensureOpen?: () => void,
+): SseKeepaliveController {
+  if (!Number.isFinite(intervalMs) || intervalMs <= 0) {
+    return { touch() {}, stop() {} };
+  }
+  let stopped = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    if (timer) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+    reply.raw.off("close", stop);
+    reply.raw.off("finish", stop);
+  };
+  const schedule = () => {
+    if (stopped) return;
+    if (timer) {
+      clearTimeout(timer);
+    }
+    timer = setTimeout(() => {
+      timer = undefined;
+      if (stopped || reply.raw.destroyed || reply.raw.writableEnded) {
+        stop();
+        return;
+      }
+      try {
+        if (!reply.raw.headersSent) {
+          if (!ensureOpen) {
+            schedule();
+            return;
+          }
+          ensureOpen();
+        }
+        if (!reply.raw.destroyed && !reply.raw.writableEnded) {
+          reply.raw.write(": keepalive\n\n");
+        }
+        schedule();
+      } catch {
+        stop();
+      }
+    }, intervalMs);
+    timer.unref();
+  };
+  schedule();
+  reply.raw.once("close", stop);
+  reply.raw.once("finish", stop);
+  return {
+    touch() {
+      schedule();
+    },
+    stop,
+  };
+}
+
 function startSseStream(reply: FastifyReply): void {
+  if (reply.raw.headersSent) return;
   reply.hijack();
   reply.raw.setHeader("Content-Type", "text/event-stream");
   reply.raw.setHeader("Cache-Control", "no-cache, no-transform");
@@ -732,6 +801,7 @@ interface OpenAiRoutesOptions {
   registry: ProviderRegistry;
   n8nApiKeys: Set<string>;
   defaultReasoningEffort?: ReasoningEffort;
+  sseKeepaliveIntervalMs?: number;
 }
 
 const requestArrivals = new WeakMap<object, number>();
@@ -856,6 +926,7 @@ export const openAiRoutes: FastifyPluginAsync<OpenAiRoutesOptions> = async (
       reply,
       options.registry,
       options.defaultReasoningEffort,
+      options.sseKeepaliveIntervalMs ?? DEFAULT_SSE_KEEPALIVE_INTERVAL_MS,
     );
   });
 
@@ -869,6 +940,7 @@ export const openAiRoutes: FastifyPluginAsync<OpenAiRoutesOptions> = async (
       reply,
       options.registry,
       options.defaultReasoningEffort,
+      options.sseKeepaliveIntervalMs ?? DEFAULT_SSE_KEEPALIVE_INTERVAL_MS,
     );
   });
 
@@ -882,6 +954,7 @@ export const openAiRoutes: FastifyPluginAsync<OpenAiRoutesOptions> = async (
       reply,
       options.registry,
       options.defaultReasoningEffort,
+      options.sseKeepaliveIntervalMs ?? DEFAULT_SSE_KEEPALIVE_INTERVAL_MS,
     );
   });
 
@@ -1018,7 +1091,9 @@ export const openAiRoutes: FastifyPluginAsync<OpenAiRoutesOptions> = async (
           reasoningId: makeId("rsn"),
           toolCallItemIds: new Map<string, string>(),
         };
+        const sseKeepaliveIntervalMs = options.sseKeepaliveIntervalMs ?? DEFAULT_SSE_KEEPALIVE_INTERVAL_MS;
         let sequenceNumber = 0;
+        let keepalive: SseKeepaliveController | undefined;
         const writeResponseStreamEvent = async (
           payload: Record<string, unknown>,
           status: "in_progress" | "completed" = "in_progress",
@@ -1037,6 +1112,7 @@ export const openAiRoutes: FastifyPluginAsync<OpenAiRoutesOptions> = async (
             sequence_number: sequenceNumber,
             ...payload,
           });
+          keepalive?.touch();
         };
         let responseStreamStarted = false;
         const beginResponseStream = async () => {
@@ -1059,6 +1135,10 @@ export const openAiRoutes: FastifyPluginAsync<OpenAiRoutesOptions> = async (
           });
         };
         if (!resolveReasoningEffort(body)) await beginResponseStream();
+        keepalive = createSseKeepalive(reply, sseKeepaliveIntervalMs, () => {
+          setServingHeaders(reply, body.model, body.model, true);
+          startSseStream(reply);
+        });
         const streamAbort = new AbortController();
         const disconnect = () => streamAbort.abort();
         reply.raw.once("close", disconnect);
@@ -1162,17 +1242,22 @@ export const openAiRoutes: FastifyPluginAsync<OpenAiRoutesOptions> = async (
             }
           }
         } catch (error) {
+          keepalive?.stop();
           if (reply.raw.destroyed) return reply;
           await beginResponseStream();
           await writeResponseStreamEvent({
             type: "error",
             object: "error",
-            ...(error instanceof ToolContractError ? toolContractErrorPayload(error) : { error: error instanceof Error ? error.message : String(error) }),
+            ...(error instanceof ToolContractError
+              ? toolContractErrorPayload(error)
+              : error instanceof ProviderFailure
+                ? { error: error.message, code: error.code }
+                : { error: error instanceof Error ? error.message : String(error) }),
           });
           reply.raw.write("data: [DONE]\n\n");
           reply.raw.end();
           return reply;
-        } finally { reply.raw.off("close", disconnect); streamAbort.abort(); }
+        } finally { keepalive?.stop(); reply.raw.off("close", disconnect); streamAbort.abort(); }
 
         const returnedModel = resolveReturnedModel(body.model, streamedResult);
         logBlankAssistantResult(app.log.warn.bind(app.log), returnedModel, streamedResult, "/responses");
@@ -1219,7 +1304,22 @@ export const openAiRoutes: FastifyPluginAsync<OpenAiRoutesOptions> = async (
         return reply;
       }
 
-      const result = normalizeNativeAssistantResult(await options.registry.runModel(body.model, runRequest));
+      const bufferedKeepalive = isStream
+        ? createSseKeepalive(
+            reply,
+            options.sseKeepaliveIntervalMs ?? DEFAULT_SSE_KEEPALIVE_INTERVAL_MS,
+            () => {
+              setServingHeaders(reply, body.model, body.model, true);
+              startSseStream(reply);
+            },
+          )
+        : undefined;
+      let result: ProviderResult;
+      try {
+        result = normalizeNativeAssistantResult(await options.registry.runModel(body.model, runRequest));
+      } finally {
+        bufferedKeepalive?.stop();
+      }
       setReasoningReceiptHeader(reply, result.reasoningEffortReceipt, isStream);
       const returnedModel = resolveReturnedModel(body.model, result);
       logBlankAssistantResult(app.log.warn.bind(app.log), returnedModel, result, "/responses");
@@ -1276,7 +1376,34 @@ export const openAiRoutes: FastifyPluginAsync<OpenAiRoutesOptions> = async (
 
       return { ...responsePayload, ...(result.reasoningEffortReceipt ? { reasoning_effort_receipt: result.reasoningEffortReceipt } : {}) };
     } catch (error) {
-      return handleModelError(reply, error);
+      if (isStream && reply.raw.headersSent) {
+        recordProviderFailure(reply, error);
+        if (!reply.raw.destroyed && !reply.raw.writableEnded) {
+          try {
+            await writeSseData(reply, {
+              type: "error",
+              object: "error",
+              ...(error instanceof ToolContractError
+                ? toolContractErrorPayload(error)
+                : error instanceof ProviderFailure && error.code === "upstream_timeout"
+                  ? gatewayError(error.message, "upstream_stream_failed", error.code)
+                  : gatewayError(
+                      "Upstream stream failed.",
+                      "upstream_stream_failed",
+                      error instanceof UpstreamError || error instanceof ProviderFailure
+                        ? error.code
+                        : "upstream_stream_failed",
+                    )),
+            });
+            reply.raw.write("data: [DONE]\n\n");
+            reply.raw.end();
+          } catch {
+            reply.raw.destroy();
+          }
+        }
+        return reply;
+      }
+      return handleModelError(reply, error, body.model);
     }
   });
 
@@ -1570,6 +1697,7 @@ async function handleChatCompletionsRequest(
   reply: FastifyReply,
   registry: ProviderRegistry,
   defaultReasoningEffort?: ReasoningEffort,
+  sseKeepaliveIntervalMs = DEFAULT_SSE_KEEPALIVE_INTERVAL_MS,
 ) {
   const isStream = Boolean(body.stream);
   if (isStream) trackChatStream(reply, body.model);
@@ -1669,11 +1797,17 @@ async function handleChatCompletionsRequest(
       let finish: ProviderResult["finishReason"] = "stop";
       let toolCount = 0;
       let content = new ContentNormalizer();
+      let keepalive: SseKeepaliveController | undefined;
       const write = async (delta: Record<string, unknown>, finish_reason: string | null = null, finalUsage?: Record<string, unknown>) => {
         await writeSseData(reply, { id: respId, object: "chat.completion.chunk", created, model: servedModel,
           ...(finalUsage ? { usage: finalUsage } : {}),
           choices: [{ index: 0, delta: stripProviderFields(delta, body.include_reasoning === true), finish_reason }] });
+        keepalive?.touch();
       };
+      keepalive = createSseKeepalive(reply, sseKeepaliveIntervalMs, () => {
+        setServingHeaders(reply, body.model, body.model, true);
+        startSseStream(reply);
+      });
       const streamAbort = new AbortController();
       const disconnect = () => streamAbort.abort();
       reply.raw.once("close", disconnect);
@@ -1690,6 +1824,7 @@ async function handleChatCompletionsRequest(
             await writeSseData(reply, { id: respId, object: "chat.completion.chunk", created, model: servedModel,
               gateway_fallback: servedRouteModel !== body.model,
               choices: [{ index: 0, delta: { role: "assistant" }, finish_reason: null }] });
+            keepalive.touch();
             started = true;
           }
           if (event.type === "output_text_delta") {
@@ -1735,10 +1870,21 @@ async function handleChatCompletionsRequest(
         reply.raw.write("data: [DONE]\n\n");
         reply.raw.end();
         return reply;
-      } finally { reply.raw.off("close", disconnect); streamAbort.abort(); }
+      } finally { keepalive.stop(); reply.raw.off("close", disconnect); streamAbort.abort(); }
     }
 
-    const result = normalizeNativeAssistantResult(await registry.runModel(body.model, runRequest));
+    const bufferedKeepalive = isStream
+      ? createSseKeepalive(reply, sseKeepaliveIntervalMs, () => {
+          setServingHeaders(reply, body.model, body.model, true);
+          startSseStream(reply);
+        })
+      : undefined;
+    let result: ProviderResult;
+    try {
+      result = normalizeNativeAssistantResult(await registry.runModel(body.model, runRequest));
+    } finally {
+      bufferedKeepalive?.stop();
+    }
     const returnedModel = resolveReturnedModel(body.model, result);
     const servedRouteModel = result.servedModel ?? body.model;
     const rawOutputText = result.outputText;
@@ -1820,11 +1966,30 @@ async function handleChatCompletionsRequest(
     recordProviderFailure(reply, error);
     if (isStream && !reply.raw.headersSent && !(error instanceof UpstreamError) && !(error instanceof ModelUnavailableForPlanError) && !(error instanceof ProviderFailure) && !(error instanceof RequestCapabilityError) && registry.canStreamModel(body.model)) startSseStream(reply);
     if (isStream && reply.raw.headersSent) {
-      failChatStream(reply, error instanceof ToolContractError ? error.code : "upstream_stream_failed");
+      failChatStream(
+        reply,
+        error instanceof ToolContractError
+          ? error.code
+          : error instanceof ProviderFailure && error.code === "upstream_timeout"
+            ? error.code
+            : "upstream_stream_failed",
+      );
       if (!reply.raw.destroyed && !reply.raw.writableEnded) {
         try {
           await writeSseData(reply, {
-            ...(error instanceof ToolContractError ? toolContractErrorPayload(error) : error instanceof ModelUnavailableForPlanError ? gatewayError(error.message, "provider_error", error.code) : gatewayError("Upstream stream failed.", "upstream_stream_failed", error instanceof UpstreamError || error instanceof ProviderFailure ? error.code : "upstream_stream_failed")),
+            ...(error instanceof ToolContractError
+              ? toolContractErrorPayload(error)
+              : error instanceof ModelUnavailableForPlanError
+                ? gatewayError(error.message, "provider_error", error.code)
+                : error instanceof ProviderFailure && error.code === "upstream_timeout"
+                  ? gatewayError(error.message, "upstream_stream_failed", error.code)
+                  : gatewayError(
+                      "Upstream stream failed.",
+                      "upstream_stream_failed",
+                      error instanceof UpstreamError || error instanceof ProviderFailure
+                        ? error.code
+                        : "upstream_stream_failed",
+                    )),
           });
           reply.raw.write("data: [DONE]\n\n");
         reply.raw.end();
@@ -1834,7 +1999,7 @@ async function handleChatCompletionsRequest(
       }
       return reply;
     }
-    return handleModelError(reply, error);
+    return handleModelError(reply, error, body.model);
   }
 }
 
@@ -2355,7 +2520,7 @@ function sendOpenAiError(
   });
 }
 
-function handleModelError(reply: FastifyReply, error: unknown): FastifyReply {
+function handleModelError(reply: FastifyReply, error: unknown, model?: string): FastifyReply {
   recordProviderFailure(reply, error);
   if (error instanceof ModelUnavailableForPlanError) return sendOpenAiError(reply, error.statusCode, error.message, "provider_error", error.code);
   if (error instanceof ProviderFailure) return sendOpenAiError(reply, error.httpStatus, error.message, "provider_error", error.code);
@@ -2367,6 +2532,12 @@ function handleModelError(reply: FastifyReply, error: unknown): FastifyReply {
   }
   if (error instanceof RequestCapabilityError) {
     return sendOpenAiError(reply, 400, error.message, "invalid_request_error", error.code);
+  }
+  if (error instanceof Error && error.message === "Request deadline exceeded") {
+    const message = model
+      ? `Model ${model} timed out: request deadline exceeded.`
+      : "Request timed out: request deadline exceeded.";
+    return sendOpenAiError(reply, 504, message, "provider_error", "upstream_timeout");
   }
   if (error instanceof Error && error.message.startsWith("Unknown model:")) {
     return sendOpenAiError(reply, 404, error.message, "invalid_model");

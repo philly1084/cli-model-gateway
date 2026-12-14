@@ -16,8 +16,8 @@ quirks:
   backoff_ms: 150
   auth_fail_fast: true
   timeouts:
-    first_token: 60000
-    total: 120000
+    first_token: 180000
+    total: 1200000
 capabilities:
   tools: true
   json_mode: true

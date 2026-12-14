@@ -26,6 +26,7 @@ import type { Provider } from "./provider";
 import { normalizeProviderUsage } from "../utils/usage";
 import { UpstreamError, hasUpstreamError } from "../utils/upstream-error.js";
 import { ProviderFailure, rejectTruncatedPayload } from "../utils/provider-failure.js";
+import { isFetchTimeoutError, withLongFetchTimeout } from "../utils/http-timeouts.js";
 
 const DEFAULT_TIMEOUT_MS = 240000;
 const DEFAULT_KIMI_CODE_MAX_TOKENS = 8192;
@@ -168,6 +169,7 @@ export class OpenAiCompatibleProvider implements Provider {
       readPositiveIntegerMetadata(metadata, "gateway_benchmark_timeout_ms"),
       request.signal,
       { requestId: request.requestId, taskId: request.requestId, session: 'gateway-inference' },
+      request.model,
     );
 
     const result = parseChatCompletionResponse(response);
@@ -299,15 +301,24 @@ export class OpenAiCompatibleProvider implements Provider {
     if (!key) throw Error("Provider credential unavailable");
     const controller = new AbortController();
     const signal = request.signal ? AbortSignal.any([request.signal, controller.signal]) : controller.signal;
-    const timer = setTimeout(() => controller.abort(), readPositiveIntegerMetadata(request.metadata, "gateway_benchmark_timeout_ms") ?? this.config.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+    const totalTimeoutMs = readPositiveIntegerMetadata(request.metadata, "gateway_benchmark_timeout_ms") ?? this.config.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     const profile = this.config.profile ? resolveProviderProfile(this.config) : undefined;
-    const firstTokenTimer = profile ? setTimeout(() => controller.abort(), profile.quirks.timeouts.first_token) : undefined;
+    const firstTokenTimeoutMs = profile?.quirks.timeouts.first_token;
+    let firstTokenTimedOut = false;
+    const timer = setTimeout(() => controller.abort(), totalTimeoutMs);
+    const firstTokenTimer = firstTokenTimeoutMs
+      ? setTimeout(() => { firstTokenTimedOut = true; controller.abort(); }, firstTokenTimeoutMs)
+      : undefined;
     try {
       signal.throwIfAborted();
       request.execution?.dispatch();
-      const response = await fetch(buildProviderUrl(this.config.baseUrl, this.config.profile ? resolveProviderProfile(this.config)!.endpoint! : "/chat/completions"), {
-        method: "POST", headers: buildRequestHeaders(key), body: JSON.stringify(body), signal,
-      }).catch(error => { throw Object.assign(error, { uncertain: true }); });
+      const response = await fetch(
+        buildProviderUrl(this.config.baseUrl, this.config.profile ? resolveProviderProfile(this.config)!.endpoint! : "/chat/completions"),
+        withLongFetchTimeout(
+          { method: "POST", headers: buildRequestHeaders(key), body: JSON.stringify(body), signal },
+          totalTimeoutMs,
+        ),
+      ).catch(error => { throw Object.assign(error, { uncertain: true }); });
       if (!response.ok) throw new UpstreamError(response.status, tryParseJson(await response.text()), profile?.quirks.json_array_errors, response.headers.get("retry-after"));
       if (response.headers.get("content-type")?.includes("application/json")) {
         const payload = tryParseJson(await response.text());
@@ -325,13 +336,19 @@ export class OpenAiCompatibleProvider implements Provider {
       const offered = new Set(request.tools.map(t => t.function.name));
       const toolEvents: ProviderStreamEvent[] = [];
       for await (const event of parseOpenAiStream(response, signal, (call, signature) => this.rememberSignature(model.providerModel || request.providerModel, request.messages, call, signature), profile?.quirks, model => { servedModel = model; }, effort => { reasoningEffortApplied = effort === reasoningEffortForwarded; })) {
-        if (event.type !== "reasoning_delta") clearTimeout(firstTokenTimer);
+        clearTimeout(firstTokenTimer);
         if (event.type === "tool_call") { requireOfferedTool(event.toolCall, offered); toolEvents.push(event); continue; }
         if (event.type === "done") for (const tool of toolEvents) yield { ...tool, resolvedModel: servedModel, reasoningEffortForwarded, reasoningEffortApplied };
         yield { ...event, resolvedModel: servedModel, reasoningEffortForwarded, reasoningEffortApplied };
       }
     } catch (error) {
-      if (controller.signal.aborted) throw new ProviderFailure("upstream_timeout", { uncertain: true });
+      if (controller.signal.aborted || isFetchTimeoutError(error)) {
+        throw new ProviderFailure("upstream_timeout", {
+          uncertain: true,
+          model: request.model,
+          timeoutMs: firstTokenTimedOut ? firstTokenTimeoutMs : totalTimeoutMs,
+        });
+      }
       if (error instanceof TypeError || (error instanceof Error && error.name === "AbortError")) throw new ProviderFailure("upstream_transport", { uncertain: true });
       throw error;
     } finally { clearTimeout(firstTokenTimer); clearTimeout(timer); controller.abort(); }
@@ -380,6 +397,8 @@ export class OpenAiCompatibleProvider implements Provider {
       },
       readPositiveIntegerMetadata(request.metadata, "gateway_benchmark_timeout_ms"),
       request.signal,
+      undefined,
+      request.model,
     );
 
     return { ...parseAnthropicMessagesResponse(response), reasoningEffortForwarded: fableEffortForwarded(body) };
@@ -417,6 +436,8 @@ export class OpenAiCompatibleProvider implements Provider {
       },
       readPositiveIntegerMetadata(request.metadata, "gateway_benchmark_timeout_ms"),
       request.signal,
+      undefined,
+      request.model,
     );
 
     return {
@@ -483,8 +504,9 @@ export class OpenAiCompatibleProvider implements Provider {
     timeoutMsOverride?: number,
     signal?: AbortSignal,
     identity?: VaultRequestIdentity,
+    model?: string,
   ): Promise<unknown> {
-    return await requestProviderJson(this.config, pathname, init, timeoutMsOverride, signal, identity);
+    return await requestProviderJson(this.config, pathname, init, timeoutMsOverride, signal, identity, model);
   }
 }
 
@@ -1331,6 +1353,7 @@ async function requestProviderJson(
   timeoutMsOverride?: number,
   signal?: AbortSignal,
   identity?: VaultRequestIdentity,
+  model?: string,
 ): Promise<unknown> {
   if (config.credentialBroker) return requestVaultProvider(config.credentialBroker, pathname, init, timeoutMsOverride ?? config.timeoutMs ?? DEFAULT_TIMEOUT_MS, signal, identity);
   const apiKey = config.apiKeyEnv ? process.env[config.apiKeyEnv]?.trim() : undefined;
@@ -1344,11 +1367,17 @@ async function requestProviderJson(
 
   let responseComplete = false;
   try {
-    const response = await fetch(buildProviderUrl(config.baseUrl, pathname), {
-      ...init,
-      headers: buildRequestHeaders(apiKey, init.headers),
-      signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
-    });
+    const response = await fetch(
+      buildProviderUrl(config.baseUrl, pathname),
+      withLongFetchTimeout(
+        {
+          ...init,
+          headers: buildRequestHeaders(apiKey, init.headers),
+          signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
+        },
+        timeoutMs,
+      ),
+    );
 
     const text = await response.text();
     responseComplete = true;
@@ -1366,7 +1395,9 @@ async function requestProviderJson(
 
     return payload;
   } catch (error) {
-    if (controller.signal.aborted) throw new ProviderFailure("upstream_timeout", { uncertain: true });
+    if (controller.signal.aborted || isFetchTimeoutError(error)) {
+      throw new ProviderFailure("upstream_timeout", { uncertain: true, model, timeoutMs });
+    }
     if (!responseComplete) throw new ProviderFailure("upstream_transport", { uncertain: true });
     throw error;
   } finally {

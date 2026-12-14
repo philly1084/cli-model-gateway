@@ -11,13 +11,35 @@ export class ProviderFailure extends Error {
   readonly finishReason: SafeFinishReason;
   readonly promptTokens?: number;
   readonly completionTokens?: number;
-  constructor(readonly code: ProviderFailureCode, details: { finishReason?: unknown; usage?: { inputTokens?: number; outputTokens?: number }; uncertain?: boolean } = {}) {
-    super(`Provider request failed: ${code}`);
+  readonly model?: string;
+  readonly timeoutMs?: number;
+  constructor(
+    readonly code: ProviderFailureCode,
+    details: {
+      finishReason?: unknown;
+      usage?: { inputTokens?: number; outputTokens?: number };
+      uncertain?: boolean;
+      model?: string;
+      timeoutMs?: number;
+      detail?: string;
+    } = {},
+  ) {
+    const message =
+      code === "upstream_timeout" && details.model
+        ? details.detail
+          ? `Model ${details.model} timed out: ${details.detail}`
+          : details.timeoutMs
+            ? `Model ${details.model} timed out after ${details.timeoutMs}ms.`
+            : `Model ${details.model} timed out.`
+        : `Provider request failed: ${code}`;
+    super(message);
     this.httpStatus = code === "reasoning_content_required" ? 400 : code === "upstream_timeout" ? 504 : 502;
     this.finishReason = safeFinishReason(details.finishReason);
     this.promptTokens = tokenCount(details.usage?.inputTokens);
     this.completionTokens = tokenCount(details.usage?.outputTokens);
     this.uncertain = details.uncertain ?? false;
+    this.model = details.model;
+    this.timeoutMs = details.timeoutMs;
   }
   readonly uncertain: boolean;
 }

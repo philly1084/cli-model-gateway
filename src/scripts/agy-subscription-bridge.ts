@@ -1,6 +1,9 @@
 import { spawn, type ChildProcessWithoutNullStreams, type SpawnOptions } from "node:child_process";
+import http from "node:http";
+import https from "node:https";
 import process from "node:process";
 import { buildPrompt } from "../utils/prompt.js";
+import { parseDurationMs } from "../utils/http-timeouts.js";
 import { resolveReasoningEffort } from "../utils/reasoning.js";
 
 export type FinishReason = "stop" | "tool_calls" | "length" | "content_filter" | "error";
@@ -31,6 +34,7 @@ export interface AgySubscriptionConfig {
   sshUser?: string;
   sshPort: number;
   printTimeout: string;
+  httpTimeoutMs?: number;
 }
 
 export interface AgyLaunch {
@@ -52,7 +56,9 @@ export interface AgyJsonEnvelope {
 const ALLOWED_MODELS = new Set(["gemini-4-neon", "gemini-4-hydrogen"]);
 const ALLOWED_EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
 const DEFAULT_EXECUTABLE = "agy";
-const DEFAULT_PRINT_TIMEOUT = "10m";
+const DEFAULT_PRINT_TIMEOUT = "18m";
+const DEFAULT_PRINT_TIMEOUT_MS = 18 * 60 * 1000;
+const DEFAULT_HTTP_TIMEOUT_GRACE_MS = 60_000;
 const DEFAULT_SSH_PORT = 22;
 
 type SpawnFn = (
@@ -96,6 +102,11 @@ export function loadAgySubscriptionConfig(env: NodeJS.ProcessEnv = process.env):
   if (!Number.isInteger(sshPort) || sshPort < 1 || sshPort > 65535) {
     throw new Error("AGY_SUBSCRIPTION_SSH_PORT must be an integer from 1 to 65535.");
   }
+  const httpTimeoutRaw = env.AGY_SUBSCRIPTION_HTTP_TIMEOUT_MS?.trim();
+  const httpTimeoutMs = httpTimeoutRaw ? Number(httpTimeoutRaw) : undefined;
+  if (httpTimeoutMs !== undefined && (!Number.isInteger(httpTimeoutMs) || httpTimeoutMs < 1000)) {
+    throw new Error("AGY_SUBSCRIPTION_HTTP_TIMEOUT_MS must be an integer >= 1000.");
+  }
   return {
     enabled: isTruthyEnv(env.AGY_SUBSCRIPTION_ENABLED),
     mode: modeRaw,
@@ -108,6 +119,7 @@ export function loadAgySubscriptionConfig(env: NodeJS.ProcessEnv = process.env):
     sshUser: env.AGY_SUBSCRIPTION_SSH_USER?.trim() || undefined,
     sshPort,
     printTimeout: env.AGY_SUBSCRIPTION_PRINT_TIMEOUT?.trim() || DEFAULT_PRINT_TIMEOUT,
+    ...(httpTimeoutMs !== undefined ? { httpTimeoutMs } : {}),
   };
 }
 
@@ -374,10 +386,79 @@ export function sanitizeDiagnostic(text: string): string {
     .trim();
 }
 
+export function isAgyTimeoutError(message: string): boolean {
+  return /\b(?:timed out|timeout|print-timeout|deadline exceeded|upstream_timeout)\b/i.test(message);
+}
+
+export function resolveAgyHttpTimeoutMs(config: Pick<AgySubscriptionConfig, "printTimeout" | "httpTimeoutMs">): number {
+  if (typeof config.httpTimeoutMs === "number" && Number.isInteger(config.httpTimeoutMs) && config.httpTimeoutMs > 0) {
+    return config.httpTimeoutMs;
+  }
+  return parseDurationMs(config.printTimeout, DEFAULT_PRINT_TIMEOUT_MS) + DEFAULT_HTTP_TIMEOUT_GRACE_MS;
+}
+
+function extractWorkerErrorDetail(body: string): string {
+  const envelope = extractJsonObject(body);
+  if (envelope && typeof envelope.error === "string" && envelope.error.trim()) {
+    return sanitizeDiagnostic(envelope.error);
+  }
+  return "";
+}
+
+async function postJsonViaNodeHttp(
+  targetUrl: URL,
+  headers: Record<string, string>,
+  payload: string,
+  timeoutMs: number,
+  model: string,
+): Promise<{ status: number; body: string }> {
+  const transport = targetUrl.protocol === "https:" ? https : http;
+  return await new Promise<{ status: number; body: string }>((resolve, reject) => {
+    let settled = false;
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      fn();
+    };
+    const req = transport.request(
+      targetUrl,
+      {
+        method: "POST",
+        headers: {
+          ...headers,
+          "content-length": String(Buffer.byteLength(payload, "utf8")),
+        },
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer | string) => {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        });
+        res.on("end", () => {
+          const body = Buffer.concat(chunks).toString("utf8");
+          finish(() => resolve({ status: res.statusCode ?? 500, body }));
+        });
+        res.on("error", (error) => {
+          finish(() => reject(error));
+        });
+      },
+    );
+    req.setTimeout(timeoutMs, () => {
+      const timeoutError = new Error(`agy-subscription timeout for model ${model} after ${timeoutMs}ms.`);
+      req.destroy(timeoutError);
+      finish(() => reject(timeoutError));
+    });
+    req.on("error", (error) => {
+      finish(() => reject(error));
+    });
+    req.end(payload);
+  });
+}
+
 export async function completeViaHttp(
   config: AgySubscriptionConfig,
   options: { model: string; prompt: string; effort?: string },
-  fetchFn: FetchFn = fetch,
+  fetchFn?: FetchFn,
 ): Promise<string> {
   if (!config.url) {
     throw new Error("AGY_SUBSCRIPTION_URL is required for http mode.");
@@ -385,23 +466,52 @@ export async function completeViaHttp(
   if (!config.token) {
     throw new Error("AGY_SUBSCRIPTION_TOKEN is required for http mode.");
   }
-  const response = await fetchFn(new URL("/v1/complete", config.url).toString(), {
-    method: "POST",
-    headers: {
-      authorization: `Bearer ${config.token}`,
-      "content-type": "application/json",
-    },
-    body: JSON.stringify({
-      model: options.model,
-      prompt: options.prompt,
-      effort: options.effort,
-      printTimeout: config.printTimeout,
-      workdir: config.workdir,
-    }),
+  const targetUrl = new URL("/v1/complete", config.url);
+  const headers = {
+    authorization: `Bearer ${config.token}`,
+    "content-type": "application/json",
+  };
+  const payload = JSON.stringify({
+    model: options.model,
+    prompt: options.prompt,
+    effort: options.effort,
+    printTimeout: config.printTimeout,
+    workdir: config.workdir,
   });
-  const body = await response.text();
-  if (!response.ok) {
-    throw new Error(`agy-subscription worker returned HTTP ${response.status}.`);
+
+  let status: number;
+  let body: string;
+  if (fetchFn) {
+    const response = await fetchFn(targetUrl.toString(), {
+      method: "POST",
+      headers,
+      body: payload,
+    });
+    status = response.status;
+    body = await response.text();
+  } else {
+    // Use node:http/https directly to avoid Undici's 300s default headersTimeout/bodyTimeout
+    // on long-running (15m+) buffered agy generations.
+    const httpTimeoutMs = resolveAgyHttpTimeoutMs(config);
+    const result = await postJsonViaNodeHttp(targetUrl, headers, payload, httpTimeoutMs, options.model);
+    status = result.status;
+    body = result.body;
+  }
+
+  if (status < 200 || status >= 300) {
+    const detail = extractWorkerErrorDetail(body);
+    if (status === 504 || isAgyTimeoutError(detail)) {
+      throw new Error(
+        detail
+          ? `agy-subscription timeout for model ${options.model}: ${detail}`
+          : `agy-subscription timeout for model ${options.model} (worker HTTP ${status}).`,
+      );
+    }
+    throw new Error(
+      detail
+        ? `agy-subscription worker returned HTTP ${status}: ${detail}`
+        : `agy-subscription worker returned HTTP ${status}.`,
+    );
   }
   return body;
 }
