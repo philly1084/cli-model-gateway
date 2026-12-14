@@ -304,11 +304,12 @@ export function loadAppConfig(): AppConfig {
     throw new Error(`Invalid SHUTDOWN_TIMEOUT_MS: ${shutdownTimeoutMsRaw}`);
   }
 
-  const requestTimeoutMsRaw = process.env.REQUEST_TIMEOUT_MS?.trim() || "300000";
+  const requestTimeoutMsRaw = process.env.REQUEST_TIMEOUT_MS?.trim() || "1200000";
   const requestTimeoutMs = Number(requestTimeoutMsRaw);
   if (!Number.isInteger(requestTimeoutMs) || requestTimeoutMs < 1000) {
     throw new Error(`Invalid REQUEST_TIMEOUT_MS: ${requestTimeoutMsRaw}`);
   }
+  const sseKeepaliveIntervalMs = parseIntegerEnv("SSE_KEEPALIVE_INTERVAL_MS", 15_000, 0);
 
   // Rate limiting configuration
   const rateLimitMaxRaw = process.env.RATE_LIMIT_MAX?.trim() || "100";
@@ -394,6 +395,7 @@ export function loadAppConfig(): AppConfig {
     maxJobLogLines,
     shutdownTimeoutMs,
     requestTimeoutMs,
+    sseKeepaliveIntervalMs,
     rateLimitMax,
     rateLimitWindowMs,
     maxRequestBodySize,

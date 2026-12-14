@@ -609,7 +609,7 @@ data:
         description: DeepSeek API
         baseUrl: https://api.deepseek.com
         apiKeyEnv: DEEPSEEK_API_KEY
-        timeoutMs: 120000
+        timeoutMs: 1200000
         models:
           - id: deepseek-flash
             providerModel: deepseek-flash

@@ -7,18 +7,22 @@ import {
   buildLocalLaunch,
   buildSshLaunch,
   completeRequest,
+  completeViaHttp,
   defaultAgySettings,
   extractJsonObject,
+  isAgyTimeoutError,
   isTransientAgyError,
   isTruthyEnv,
   loadAgySubscriptionConfig,
   parseAgyJsonOutput,
   parseBridgeArgs,
   readStatus,
+  resolveAgyHttpTimeoutMs,
   resolveAgyModel,
   sanitizeDiagnostic,
 } from "../scripts/agy-subscription-bridge.js";
-import { loadWorkerListenConfig as loadListenConfig } from "../scripts/agy-subscription-worker.js";
+import { createAgySubscriptionWorker, loadWorkerListenConfig as loadListenConfig } from "../scripts/agy-subscription-worker.js";
+import http from "node:http";
 
 test("subscription models and prompts stay narrow", () => {
   assert.equal(resolveAgyModel("gemini-4-neon"), "gemini-4-neon");
@@ -47,7 +51,7 @@ test("agy argv uses print mode, sandbox, and session-only denies", () => {
     "--output-format",
     "json",
     "--print-timeout",
-    "10m",
+    "18m",
   ]);
   assert.ok(args.includes("--sandbox"));
   assert.ok(args.includes("--effort"));
@@ -131,7 +135,7 @@ test("http completion posts to the worker and never requires a local agy binary"
   assert.deepEqual(calls[0]?.body, {
     model: "gemini-4-neon",
     prompt: "Reply with the number 391 only",
-    printTimeout: "10m",
+    printTimeout: "18m",
   });
 });
 
@@ -208,4 +212,80 @@ test("transient agy entitlement errors are retryable, others are not", () => {
     true,
   );
   assert.equal(isTransientAgyError("PERMISSION_DENIED (code 403)"), false);
+});
+
+test("agy-subscription HTTP timeout scales from printTimeout and allows explicit override", () => {
+  const defaultConfig = loadAgySubscriptionConfig({});
+  assert.equal(defaultConfig.printTimeout, "18m");
+  assert.equal(resolveAgyHttpTimeoutMs(defaultConfig), 19 * 60 * 1000);
+
+  const customPrint = loadAgySubscriptionConfig({ AGY_SUBSCRIPTION_PRINT_TIMEOUT: "15m" });
+  assert.equal(resolveAgyHttpTimeoutMs(customPrint), 16 * 60 * 1000);
+
+  const override = loadAgySubscriptionConfig({ AGY_SUBSCRIPTION_HTTP_TIMEOUT_MS: "1140000" });
+  assert.equal(resolveAgyHttpTimeoutMs(override), 1_140_000);
+  assert.equal(isAgyTimeoutError("print-timeout exceeded"), true);
+  assert.equal(isAgyTimeoutError("upstream_timeout"), true);
+});
+
+test("agy-subscription node:http transport handles slow worker responses and reports clear model timeout", async () => {
+  let delayMs = 40;
+  let statusCode = 200;
+  let responsePayload: Record<string, unknown> = { output_text: "<html>ok</html>", finish_reason: "stop" };
+  const server = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (chunk) => { body += chunk; });
+    req.on("end", () => {
+      const parsed = JSON.parse(body);
+      setTimeout(() => {
+        if (res.destroyed) return;
+        res.writeHead(statusCode, { "content-type": "application/json" });
+        res.end(JSON.stringify(statusCode === 200 ? { ...responsePayload, echoedTimeout: parsed.printTimeout } : responsePayload));
+      }, delayMs);
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+  try {
+    const config = loadAgySubscriptionConfig({
+      AGY_SUBSCRIPTION_ENABLED: "true",
+      AGY_SUBSCRIPTION_MODE: "http",
+      AGY_SUBSCRIPTION_URL: baseUrl,
+      AGY_SUBSCRIPTION_TOKEN: "secret-token",
+    });
+    const okRaw = await completeViaHttp({ ...config, httpTimeoutMs: 500 }, { model: "gemini-4-neon", prompt: "build site" });
+    assert.deepEqual(parseAgyJsonOutput(okRaw), { output_text: "<html>ok</html>", finish_reason: "stop" });
+
+    // Timeout on slow response names the model
+    delayMs = 300;
+    await assert.rejects(
+      completeViaHttp({ ...config, httpTimeoutMs: 60 }, { model: "gemini-4-neon", prompt: "build site" }),
+      /agy-subscription timeout for model gemini-4-neon after 60ms\./,
+    );
+
+    // Worker 504 surfaces timeout diagnostic naming the model
+    delayMs = 10;
+    statusCode = 504;
+    responsePayload = { ok: false, code: "upstream_timeout", error: "agy print-timeout exceeded" };
+    await assert.rejects(
+      completeViaHttp({ ...config, httpTimeoutMs: 500 }, { model: "gemini-4-neon", prompt: "build site" }),
+      /agy-subscription timeout for model gemini-4-neon: agy print-timeout exceeded/,
+    );
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test("agy-subscription worker disables Node 300s default requestTimeout for long generations", () => {
+  const server = createAgySubscriptionWorker({
+    bind: "127.0.0.1",
+    port: 8787,
+    token: "secret",
+    executable: "agy",
+    printTimeout: "18m",
+  });
+  assert.equal(server.requestTimeout, 0);
+  assert.equal(server.timeout, 0);
 });

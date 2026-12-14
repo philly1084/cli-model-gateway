@@ -9,7 +9,7 @@ export const gatewayPolicySchema = z.object({
   operationId: z.string().regex(/^[\w.-]{1,128}$/),
   allowFallback: z.boolean(),
   maxAttempts: z.number().int().min(1).max(8),
-  maxLatencyMs: z.number().int().min(1).max(600000),
+  maxLatencyMs: z.number().int().min(1).max(1200000),
   maxEvidenceAgeMs: z.number().int().min(1).max(86400000).optional(),
 }).strict();
 export type ExecutionReceipt = Record<string, string | number | boolean>;

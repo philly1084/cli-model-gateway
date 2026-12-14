@@ -283,6 +283,8 @@ export interface AppConfig {
   shutdownTimeoutMs: number;
   // HTTP request/socket timeout in milliseconds
   requestTimeoutMs: number;
+  // Interval for SSE keepalive comments on long-running streams (0 disables)
+  sseKeepaliveIntervalMs?: number;
   // Rate limiting configuration
   rateLimitMax: number;
   rateLimitWindowMs: number;

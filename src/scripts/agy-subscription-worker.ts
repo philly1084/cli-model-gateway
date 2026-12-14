@@ -2,6 +2,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import process from "node:process";
 import {
   buildLocalLaunch,
+  isAgyTimeoutError,
   loadAgySubscriptionConfig,
   parseAgyJsonOutput,
   resolveAgyEffort,
@@ -67,7 +68,8 @@ function send(res: ServerResponse, status: number, body: unknown): void {
 }
 
 export function createAgySubscriptionWorker(config: WorkerListenConfig) {
-  return createServer(async (req, res) => {
+  const server = createServer(async (req, res) => {
+    let requestedModel = "unknown";
     try {
       const url = new URL(req.url ?? "/", "http://agy-subscription.local");
       if (!authorized(req, config.token)) {
@@ -82,6 +84,8 @@ export function createAgySubscriptionWorker(config: WorkerListenConfig) {
         send(res, 404, { ok: false, error: "not_found" });
         return;
       }
+      // Disable per-response inactivity timeout so 15m+ headless agy generations can complete.
+      res.setTimeout(0);
       const parsed = JSON.parse(await readBody(req)) as GatewayRequest & {
         model?: unknown;
         prompt?: unknown;
@@ -90,6 +94,7 @@ export function createAgySubscriptionWorker(config: WorkerListenConfig) {
         workdir?: unknown;
       };
       const model = resolveAgyModel(typeof parsed.model === "string" ? parsed.model : "");
+      requestedModel = model;
       const prompt = typeof parsed.prompt === "string" ? parsed.prompt.trim() : "";
       if (!prompt) {
         send(res, 400, { ok: false, error: "empty_prompt" });
@@ -119,12 +124,26 @@ export function createAgySubscriptionWorker(config: WorkerListenConfig) {
       );
       send(res, 200, parseAgyJsonOutput(stdout));
     } catch (error) {
-      send(res, 500, {
-        ok: false,
-        error: sanitizeDiagnostic(error instanceof Error ? error.message : "worker_failed"),
-      });
+      const diagnostic = sanitizeDiagnostic(error instanceof Error ? error.message : "worker_failed");
+      const timedOut = isAgyTimeoutError(diagnostic);
+      process.stderr.write(
+        `${new Date().toISOString()} agy-subscription worker ${timedOut ? "timeout" : "error"} (model=${requestedModel}): ${diagnostic}\n`,
+      );
+      if (!res.headersSent && !res.destroyed) {
+        send(res, timedOut ? 504 : 500, {
+          ok: false,
+          ...(timedOut ? { code: "upstream_timeout", model: requestedModel } : {}),
+          error: diagnostic,
+        });
+      }
     }
   });
+  // Allow long-running completions (>5m) without Node's 300s default request/socket timeouts.
+  server.requestTimeout = 0;
+  server.headersTimeout = 60_000;
+  server.keepAliveTimeout = 65_000;
+  server.setTimeout(0);
+  return server;
 }
 
 async function main(): Promise<void> {

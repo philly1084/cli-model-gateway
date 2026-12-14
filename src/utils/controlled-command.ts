@@ -6,7 +6,7 @@ export async function* controlledCommand(command: ResolvedCommand, input: string
   signal.throwIfAborted();
   const grouped = process.platform !== "win32";
   const child = spawn(command.executable, command.args, { env: { ...process.env, ...command.env }, cwd: command.cwd, stdio: "pipe", detached: grouped });
-  let closed = false, stopping = false, overflow = false, code: number | null = null, failure: Error | undefined, bytes = 0;
+  let closed = false, stopping = false, timedOut = false, overflow = false, code: number | null = null, failure: Error | undefined, bytes = 0;
   let upstreamFailure: Error | undefined;
   const queue: CommandStreamEvent[] = [];
   let wake: (() => void) | undefined, escalation: ReturnType<typeof setTimeout> | undefined;
@@ -14,7 +14,7 @@ export async function* controlledCommand(command: ResolvedCommand, input: string
   const kill = (kind: NodeJS.Signals) => { try { if (grouped && child.pid) process.kill(-child.pid, kind); else child.kill(kind); } catch { /* absence is checked separately */ } };
   const absent = () => { if (!grouped) return closed; if (!child.pid) return closed; try { process.kill(-child.pid, 0); return false; } catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH"; } };
   const stop = () => { if (stopping) return; stopping = true; kill("SIGTERM"); escalation = setTimeout(() => kill("SIGKILL"), 1000); notify(); };
-  const timer = setTimeout(stop, command.timeoutMs);
+  const timer = setTimeout(() => { timedOut = true; stop(); }, command.timeoutMs);
   signal.addEventListener("abort", stop, { once: true });
   if (signal.aborted) stop();
   child.on("error", error => { failure = error; closed = true; notify(); });
@@ -45,6 +45,7 @@ export async function* controlledCommand(command: ResolvedCommand, input: string
   }
   if (signal.aborted) throw Object.assign(Error("Provider execution stopped; remote outcome is uncertain"), { uncertain: true });
   if (upstreamFailure) throw upstreamFailure;
+  if (timedOut) throw Object.assign(Error(`Provider command timed out after ${command.timeoutMs}ms.`), { timedOut: true, uncertain: true });
   if (stopping || overflow) throw Object.assign(Error("Provider execution stopped; remote outcome is uncertain"), { uncertain: true });
   if (failure) throw failure;
   if (code !== 0) throw Error("Provider command failed");

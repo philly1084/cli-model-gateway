@@ -25,6 +25,7 @@ import { normalizeNativeAssistantResult } from "../utils/assistant-output";
 import { normalizeProviderUsage } from "../utils/usage";
 import type { Provider } from "./provider";
 import { UpstreamError, cliModelErrorDetector } from "../utils/upstream-error.js";
+import { ProviderFailure } from "../utils/provider-failure.js";
 
 interface JsonContract {
   output_text?: string;
@@ -95,16 +96,42 @@ export class CliProvider implements Provider {
     const prepared = await this.prepareCommandExecution({ ...request, stream: false });
     try {
       request.signal?.throwIfAborted(); request.execution?.dispatch();
-      const output = await runCommand(prepared.resolved, prepared.stdinPayload, request.signal, absent => request.execution?.cleanup(absent), cliModelErrorDetector(this.config.profile ? resolveProviderProfile(this.config)?.quirks.unsupported_model_patterns : undefined));
+      let output;
+      try {
+        output = await runCommand(prepared.resolved, prepared.stdinPayload, request.signal, absent => request.execution?.cleanup(absent), cliModelErrorDetector(this.config.profile ? resolveProviderProfile(this.config)?.quirks.unsupported_model_patterns : undefined));
+      } catch (error) {
+        if (error && typeof error === "object" && "timedOut" in error && (error as { timedOut?: unknown }).timedOut === true) {
+          throw new ProviderFailure("upstream_timeout", {
+            uncertain: true,
+            model: request.model,
+            timeoutMs: prepared.resolved.timeoutMs,
+            detail: `Provider command timed out after ${prepared.resolved.timeoutMs}ms.`,
+          });
+        }
+        throw error;
+      }
       if (!privateSceneTurn(request.metadata) && isTruthyEnv(process.env.CODEX_APPSERVER_DEBUG_RPC) && output.stderr.trim()) {
         process.stderr.write(output.stderr);
       }
       if (output.timedOut) {
-        throw new Error(`Provider command timed out after ${prepared.resolved.timeoutMs}ms.`);
+        throw new ProviderFailure("upstream_timeout", {
+          uncertain: true,
+          model: request.model,
+          timeoutMs: prepared.resolved.timeoutMs,
+          detail: `Provider command timed out after ${prepared.resolved.timeoutMs}ms.`,
+        });
       }
 
       if (output.exitCode !== 0) {
         if (privateSceneTurn(request.metadata)) throw new Error(`Actor preview provider command failed with code ${output.exitCode}.`);
+        const combinedDiagnostic = `${output.stderr}\n${output.stdout}`;
+        if (/\b(?:agy-subscription timeout|upstream_timeout|print-timeout|timed out)\b/i.test(combinedDiagnostic)) {
+          throw new ProviderFailure("upstream_timeout", {
+            uncertain: true,
+            model: request.model,
+            timeoutMs: prepared.resolved.timeoutMs,
+          });
+        }
         throw new Error(
           [
             `Provider command exited with code ${output.exitCode}.`,
@@ -143,7 +170,10 @@ export class CliProvider implements Provider {
 
     const controller = new AbortController();
     const profile = this.config.profile ? resolveProviderProfile(this.config) : undefined;
-    const firstTokenTimer = profile ? setTimeout(() => controller.abort(Error("Provider first-token timeout")), profile.quirks.timeouts.first_token) : undefined;
+    const firstTokenTimeoutMs = profile?.quirks.timeouts.first_token;
+    const firstTokenTimer = firstTokenTimeoutMs
+      ? setTimeout(() => controller.abort(Error("Provider first-token timeout")), firstTokenTimeoutMs)
+      : undefined;
     request = { ...request, signal: request.signal ? AbortSignal.any([request.signal, controller.signal]) : controller.signal };
     try {
       let pendingStdout = "";
@@ -152,7 +182,7 @@ export class CliProvider implements Provider {
       const calls: ProviderToolCall[] = [];
       const accept = (event: ProviderStreamEvent): ProviderStreamEvent | undefined => {
         event.reasoningEffortForwarded = this.forwardedReasoningEffort(request);
-        if (event.type !== "reasoning_delta") clearTimeout(firstTokenTimer);
+        clearTimeout(firstTokenTimer);
         if (terminal) throw new ToolContractError("data_after_done", event);
         normalizeStreamToolEvent(event, allowedTools);
         if (event.type === "tool_call") { calls.push(event.toolCall); strictToolCalls(calls); return; }
@@ -196,6 +226,22 @@ export class CliProvider implements Provider {
       if ((calls.length > 0) !== (final.finishReason === "tool_calls")) throw new ToolContractError("finish_reason_mismatch", final);
       for (const call of calls) yield {type:"tool_call",toolCall:call, reasoningEffortForwarded: final.reasoningEffortForwarded, reasoningEffortApplied: final.reasoningEffortApplied};
       yield final;
+    } catch (error) {
+      if (controller.signal.aborted) {
+        throw new ProviderFailure("upstream_timeout", {
+          uncertain: true,
+          model: request.model,
+          timeoutMs: firstTokenTimeoutMs,
+        });
+      }
+      if (error && typeof error === "object" && "timedOut" in error && (error as { timedOut?: unknown }).timedOut === true) {
+        throw new ProviderFailure("upstream_timeout", {
+          uncertain: true,
+          model: request.model,
+          timeoutMs: prepared.resolved.timeoutMs,
+        });
+      }
+      throw error;
     } finally {
       clearTimeout(firstTokenTimer);
       controller.abort();

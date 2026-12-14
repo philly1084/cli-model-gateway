@@ -174,7 +174,7 @@ providers:
         - "{{provider_model}}"
       input: request_json_stdin
       output: json_contract
-      timeoutMs: 600000
+      timeoutMs: 1200000
     auth:
       statusCommand:
         executable: node
@@ -745,7 +745,7 @@ providers:
     description: DeepSeek API - excellent for coding tasks with free tier
     baseUrl: https://api.deepseek.com
     apiKeyEnv: DEEPSEEK_API_KEY
-    timeoutMs: 120000
+    timeoutMs: 1200000
     models:
       - id: deepseek-flash
         providerModel: deepseek-flash

@@ -1,9 +1,11 @@
 import { loadAppConfig, loadProvidersFile, loadRemoteCliTargetsFile } from "./config";
+import { configureGlobalUndiciTimeouts } from "./utils/http-timeouts.js";
 import { ProviderRegistry } from "./providers/registry";
 import { buildServer } from "./server";
 
 async function main(): Promise<void> {
   const config = loadAppConfig();
+  configureGlobalUndiciTimeouts(config.requestTimeoutMs);
   const providersFile = loadProvidersFile(config.providersPath);
   const remoteCliTargets = config.remoteCliTargetsPath
     ? loadRemoteCliTargetsFile(config.remoteCliTargetsPath) ?? providersFile.remoteCliTargets
@@ -72,6 +74,7 @@ async function main(): Promise<void> {
       remoteCliToolAuthScopes: [...config.remoteCliToolAuthScopes],
       shutdownTimeoutMs: config.shutdownTimeoutMs,
       requestTimeoutMs: config.requestTimeoutMs,
+      sseKeepaliveIntervalMs: config.sseKeepaliveIntervalMs,
       defaultReasoningEffort: config.defaultReasoningEffort,
       autoRouterBenchmarkOnStart: config.autoRouterBenchmarkOnStart,
       autoRouterBenchmarkTimeoutMs: config.autoRouterBenchmarkTimeoutMs,
