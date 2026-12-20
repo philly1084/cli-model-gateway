@@ -101,7 +101,7 @@ export function checkKimiK3ProviderConfig(source, options = {}) {
   };
 }
 
-async function readBoundedStdin() {
+export async function readBoundedStdin() {
   const chunks = [];
   let size = 0;
   for await (const chunk of process.stdin) {

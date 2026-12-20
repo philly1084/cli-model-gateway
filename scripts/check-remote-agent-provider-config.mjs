@@ -5,7 +5,7 @@ import path from 'node:path';
 import process from 'node:process';
 import { pathToFileURL } from 'node:url';
 import { parseDocument } from 'yaml';
-import { checkKimiK3ProviderConfig } from './check-kimi-k3-provider-config.mjs';
+import { checkKimiK3ProviderConfig, readBoundedStdin } from './check-kimi-k3-provider-config.mjs';
 
 const MAX_PROVIDERS_CONFIG_BYTES = 2 * 1024 * 1024;
 const CODEX_PROVIDER_ID = 'codex-cli';
@@ -76,20 +76,6 @@ export function checkRemoteAgentProviderConfig(source, options = {}) {
       modelFlag: CODEX_SESSION.modelFlag,
     },
   };
-}
-
-async function readBoundedStdin() {
-  const chunks = [];
-  let size = 0;
-  for await (const chunk of process.stdin) {
-    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    size += buffer.length;
-    if (size > MAX_PROVIDERS_CONFIG_BYTES) {
-      throw new Error(`stdin exceeds ${MAX_PROVIDERS_CONFIG_BYTES} bytes.`);
-    }
-    chunks.push(buffer);
-  }
-  return Buffer.concat(chunks).toString('utf8');
 }
 
 async function readBoundedFile(file) {

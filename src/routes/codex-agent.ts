@@ -1,17 +1,13 @@
 import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from "fastify";
-import { z } from "zod";
 import { CodexAgentManager } from "../jobs/codex-agent-manager";
-import { codexAgentRunRequestSchema } from "../validation";
+import { extractApiToken } from "../utils/auth.js";
+import { codexAgentRunRequestSchema, validateBody } from "../validation";
 
 interface CodexAgentRoutesOptions {
   manager: CodexAgentManager;
   adminApiKey: string;
   frontendApiKeys: Set<string>;
 }
-
-type ValidationResult<T> =
-  | { success: true; data: T }
-  | { success: false; error: string };
 
 export const codexAgentRoutes: FastifyPluginAsync<CodexAgentRoutesOptions> = async (
   app,
@@ -151,34 +147,6 @@ export const codexAgentRoutes: FastifyPluginAsync<CodexAgentRoutesOptions> = asy
 function getRunId(request: FastifyRequest): string {
   const params = request.params as { runId?: string };
   return params.runId?.trim() || "";
-}
-
-function extractApiToken(request: FastifyRequest): string | null {
-  const xApiKey = request.headers["x-api-key"];
-  const xApiKeyValue = Array.isArray(xApiKey) ? xApiKey[0] : xApiKey;
-  if (typeof xApiKeyValue === "string" && xApiKeyValue.trim()) {
-    return xApiKeyValue.trim();
-  }
-  const authorization = request.headers.authorization;
-  if (authorization && authorization.toLowerCase().startsWith("bearer ")) {
-    const token = authorization.slice("bearer ".length).trim();
-    return token || null;
-  }
-  return null;
-}
-
-function validateBody<T>(body: unknown, schema: z.ZodSchema<T>): ValidationResult<T> {
-  const result = schema.safeParse(body);
-  if (!result.success) {
-    return {
-      success: false,
-      error: result.error.issues.map((issue) => {
-        const path = issue.path.length > 0 ? issue.path.join(".") : "root";
-        return `${path}: ${issue.message}`;
-      }).join("; "),
-    };
-  }
-  return { success: true, data: result.data };
 }
 
 function handleMutationError(reply: FastifyReply, error: unknown): FastifyReply {

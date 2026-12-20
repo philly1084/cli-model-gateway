@@ -264,3 +264,19 @@ export type ProviderSessionSignalRequest = z.infer<typeof providerSessionSignalR
 export type RemoteAgentTaskCreateRequest = z.infer<typeof remoteAgentTaskCreateRequestSchema>;
 export type CodexAgentRunRequest = z.infer<typeof codexAgentRunRequestSchema>;
 export type RemoteAgentHandoff = z.infer<typeof remoteAgentHandoffSchema>;
+
+export type ValidationResult<T> =
+  | { success: true; data: T }
+  | { success: false; error: string };
+
+export function validateBody<T>(body: unknown, schema: z.ZodSchema<T>): ValidationResult<T> {
+  const result = schema.safeParse(body);
+  if (!result.success) {
+    const issues = result.error.issues.map((issue) => {
+      const path = issue.path.length > 0 ? issue.path.join(".") : "root";
+      return `${path}: ${issue.message}`;
+    });
+    return { success: false, error: issues.join("; ") };
+  }
+  return { success: true, data: result.data };
+}

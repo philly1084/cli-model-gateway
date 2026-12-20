@@ -1,6 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from "node:child_process";
 import type { RemoteCliTargetConfig } from "../types";
 import { makeId } from "../utils/ids";
+import { isWithinRemoteRoot, normalizeRemotePath } from "../utils/remote-path.js";
 import { shellEscape } from "../utils/shell";
 
 const DEFAULT_OPENCODE_EXECUTABLE = "opencode";
@@ -374,29 +375,6 @@ function resolveRemoteCwd(requestedCwd: string | undefined, target: RemoteCliTar
     throw new Error(`Requested cwd is outside target ${target.targetId} allowed roots: ${cwd}`);
   }
   return cwd;
-}
-
-function normalizeRemotePath(value: string): string {
-  const trimmed = value.trim().replace(/\\/g, "/");
-  if (!trimmed.startsWith("/")) {
-    throw new Error(`Remote cwd must be an absolute POSIX path: ${value}`);
-  }
-  const parts: string[] = [];
-  for (const part of trimmed.split("/")) {
-    if (!part || part === ".") {
-      continue;
-    }
-    if (part === "..") {
-      parts.pop();
-      continue;
-    }
-    parts.push(part);
-  }
-  return `/${parts.join("/")}`;
-}
-
-function isWithinRemoteRoot(cwd: string, root: string): boolean {
-  return cwd === root || cwd.startsWith(`${root}/`);
 }
 
 function normalizeWaitMs(value: number | undefined): number {

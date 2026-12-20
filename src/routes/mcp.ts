@@ -2,6 +2,7 @@ import type { FastifyPluginAsync, FastifyRequest } from "fastify";
 import { z } from "zod";
 import type { RemoteCliToolAuthScope, RemoteCliTargetConfig } from "../types";
 import { RemoteCliToolManager } from "../jobs/remote-cli-tool-manager";
+import { extractApiToken } from "../utils/auth.js";
 
 const MCP_SSE_HEARTBEAT_MS = 15000;
 
@@ -308,23 +309,5 @@ function getRemoteCliAuthScope(
   if (options.n8nApiKeys.has(token)) {
     return "n8n";
   }
-  return null;
-}
-
-function extractApiToken(request: FastifyRequest): string | null {
-  const xApiKey = request.headers["x-api-key"];
-  const xApiKeyValue = Array.isArray(xApiKey) ? xApiKey[0] : xApiKey;
-  if (typeof xApiKeyValue === "string" && xApiKeyValue.trim()) {
-    return xApiKeyValue.trim();
-  }
-
-  const authorization = request.headers.authorization;
-  if (authorization && authorization.toLowerCase().startsWith("bearer ")) {
-    const token = authorization.slice("bearer ".length).trim();
-    if (token) {
-      return token;
-    }
-  }
-
   return null;
 }

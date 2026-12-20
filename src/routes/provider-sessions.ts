@@ -1,13 +1,14 @@
 import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from "fastify";
-import { z } from "zod";
 import type { ProviderRegistry } from "../providers/registry";
 import { ProviderSessionManager } from "../jobs/provider-session-manager";
+import { extractApiToken } from "../utils/auth.js";
 import { requireRemoteReasoning } from "../utils/remote-reasoning";
 import {
   providerSessionCreateRequestSchema,
   providerSessionInputRequestSchema,
   providerSessionResizeRequestSchema,
   providerSessionSignalRequestSchema,
+  validateBody,
 } from "../validation";
 
 interface ProviderSessionRoutesOptions {
@@ -18,10 +19,6 @@ interface ProviderSessionRoutesOptions {
 }
 
 type AuthScope = "admin" | "frontend";
-
-type ValidationResult<T> =
-  | { success: true; data: T }
-  | { success: false; error: string };
 
 export const providerSessionRoutes: FastifyPluginAsync<ProviderSessionRoutesOptions> = async (
   app,
@@ -283,39 +280,9 @@ function isStreamTokenAuthorized(
   return session?.streamToken === token;
 }
 
-function extractApiToken(request: FastifyRequest): string | null {
-  const xApiKey = request.headers["x-api-key"];
-  const xApiKeyValue = Array.isArray(xApiKey) ? xApiKey[0] : xApiKey;
-  if (typeof xApiKeyValue === "string" && xApiKeyValue.trim()) {
-    return xApiKeyValue.trim();
-  }
-
-  const authorization = request.headers.authorization;
-  if (authorization && authorization.toLowerCase().startsWith("bearer ")) {
-    const token = authorization.slice("bearer ".length).trim();
-    if (token) {
-      return token;
-    }
-  }
-
-  return null;
-}
-
 function getRequestScope(request: FastifyRequest): AuthScope {
   const scope = (request as FastifyRequest & { sessionAuthScope?: AuthScope }).sessionAuthScope;
   return scope === "admin" ? "admin" : "frontend";
-}
-
-function validateBody<T>(body: unknown, schema: z.ZodSchema<T>): ValidationResult<T> {
-  const result = schema.safeParse(body);
-  if (!result.success) {
-    const issues = result.error.issues.map((issue) => {
-      const path = issue.path.length > 0 ? issue.path.join(".") : "root";
-      return `${path}: ${issue.message}`;
-    });
-    return { success: false, error: issues.join("; ") };
-  }
-  return { success: true, data: result.data };
 }
 
 function handleSessionMutationError(reply: FastifyReply, error: unknown): FastifyReply {

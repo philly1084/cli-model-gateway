@@ -406,27 +406,6 @@ function isFinishReason(value: unknown): value is FinishReason {
   );
 }
 
-function sanitizeValue(value: unknown, depth = 0): unknown {
-  if (depth > 20) {
-    return value;
-  }
-
-  if (Array.isArray(value)) {
-    return value.map((item) => sanitizeValue(item, depth + 1));
-  }
-
-  if (!value || typeof value !== "object") {
-    return value;
-  }
-
-  const out: Record<string, unknown> = {};
-  for (const [rawKey, rawVal] of Object.entries(value as Record<string, unknown>)) {
-    const trimmedKey = rawKey.trim();
-    out[trimmedKey || rawKey] = sanitizeValue(rawVal, depth + 1);
-  }
-  return out;
-}
-
 function asToolCallArguments(value: unknown): string { return strictToolArguments(value); }
 
 export function normalizeToolCallsFromContract(raw: unknown): NonNullable<JsonContract["tool_calls"]> {

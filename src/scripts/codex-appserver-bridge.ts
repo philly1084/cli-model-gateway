@@ -12,6 +12,13 @@ import { fileURLToPath } from "node:url";
 import { resolveReasoningEffort, returnedReasoningEffort } from "../utils/reasoning";
 import { isProfileManagedModel } from "../utils/route-table.js";
 import { getCodexExecutableCandidates } from "../utils/runtime-template-vars";
+import {
+  isAllowedLocalImageArtifactPath,
+  isPlaceholderImageUrl,
+  isSupportedImageBytes,
+  normalizeBase64ImageData,
+} from "../utils/image-artifacts.js";
+import { computeMonotonicDelta } from "../utils/text-delta.js";
 
 interface GatewayMessage {
   role?: unknown;
@@ -394,19 +401,6 @@ function summarizeRpcParams(params?: Record<string, unknown>): Record<string, un
   }
 
   return summary;
-}
-
-function computeMonotonicDelta(previousText: string, nextText: string): string {
-  if (!nextText) {
-    return "";
-  }
-  if (!previousText) {
-    return nextText;
-  }
-  if (!nextText.startsWith(previousText)) {
-    return "";
-  }
-  return nextText.slice(previousText.length);
 }
 
 function parseRequest(input: string): GatewayRequest {
@@ -1013,7 +1007,7 @@ function normalizeImageGenerationUrl(value: unknown): string {
     if (!/^https?:\/\//i.test(trimmed) || /[<>]/.test(trimmed)) {
       return "";
     }
-    return isPlaceholderImageGenerationUrl(trimmed) ? "" : trimmed;
+    return isPlaceholderImageUrl(trimmed) ? "" : trimmed;
   }
 
   if (isObjectRecord(value)) {
@@ -1021,23 +1015,6 @@ function normalizeImageGenerationUrl(value: unknown): string {
   }
 
   return "";
-}
-
-function isPlaceholderImageGenerationUrl(value: string): boolean {
-  try {
-    const hostname = new URL(value).hostname.toLowerCase();
-    return (
-      hostname === "example.com" ||
-      hostname === "www.example.com" ||
-      hostname === "example.net" ||
-      hostname === "www.example.net" ||
-      hostname === "example.org" ||
-      hostname === "www.example.org" ||
-      hostname.endsWith(".example")
-    );
-  } catch {
-    return true;
-  }
 }
 
 function normalizeLocalImageGenerationReference(value: unknown): ImageGenerationItem | null {
@@ -1065,7 +1042,7 @@ function normalizeLocalImageGenerationFileUrl(value: string): ImageGenerationIte
 }
 
 function normalizeLocalImageGenerationFilePath(filePath: string): ImageGenerationItem | null {
-  if (!isAllowedLocalImageGenerationPath(filePath)) {
+  if (!isAllowedLocalImageArtifactPath(filePath)) {
     return null;
   }
 
@@ -1078,14 +1055,6 @@ function normalizeLocalImageGenerationFilePath(filePath: string): ImageGeneratio
   } catch {
     return null;
   }
-}
-
-function isAllowedLocalImageGenerationPath(filePath: string): boolean {
-  const normalized = filePath.replace(/\\/g, "/").toLowerCase();
-  return (
-    normalized.includes("/.codex/generated_images/") ||
-    normalized.includes("/.codex/artifacts/")
-  );
 }
 
 function collectRecentCodexGeneratedImageItems(startedAt: number): ImageGenerationItem[] {
@@ -1150,21 +1119,6 @@ function collectRecentImageFileCandidates(
   }
 }
 
-function isSupportedImageBytes(bytes: Buffer): boolean {
-  return (
-    bufferStartsWith(bytes, [0x89, 0x50, 0x4e, 0x47]) ||
-    bufferStartsWith(bytes, [0xff, 0xd8, 0xff]) ||
-    bufferStartsWith(bytes, [0x47, 0x49, 0x46, 0x38]) ||
-    (bufferStartsWith(bytes, [0x52, 0x49, 0x46, 0x46]) &&
-      bytes.subarray(8, 12).toString("ascii") === "WEBP") ||
-    bytes.subarray(0, 512).toString("utf8").trimStart().toLowerCase().startsWith("<svg")
-  );
-}
-
-function bufferStartsWith(bytes: Buffer, prefix: number[]): boolean {
-  return prefix.every((byte, index) => bytes[index] === byte);
-}
-
 function normalizeInlineImageGenerationValue(value: unknown): ImageGenerationItem | null {
   if (!value) {
     return null;
@@ -1191,14 +1145,6 @@ function normalizeInlineImageGenerationValue(value: unknown): ImageGenerationIte
   }
 
   return normalizeImageGenerationString(data) ?? { b64_json: data.replace(/\s/g, "") };
-}
-
-function normalizeBase64ImageData(value: string): string | null {
-  const normalized = value.replace(/\s/g, "");
-  if (!/^[A-Za-z0-9+/]{100,}={0,2}$/.test(normalized)) {
-    return null;
-  }
-  return normalized;
 }
 
 function firstNonEmptyString(...values: unknown[]): string | undefined {

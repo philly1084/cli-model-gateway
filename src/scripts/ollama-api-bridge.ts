@@ -3,6 +3,7 @@ import { parseAssistantPayloadText } from "../utils/assistant-output.js";
 import { extractTextContentOrJson } from "../utils/prompt.js";
 import { resolveReasoningEffort } from "../utils/reasoning.js";
 import { normalizeToolAlias, normalizeToolName } from "../utils/tools.js";
+import { parseModelBridgeArgs, type ModelBridgeArgs } from "../utils/bridge-args.js";
 
 type FinishReason = "stop" | "tool_calls" | "length" | "error";
 
@@ -67,26 +68,8 @@ type OllamaChatMessage = {
   }>;
 };
 
-type OllamaBridgeArgs = {
-  model: string;
-};
-
-export function parseOllamaBridgeArgs(argv: string[]): OllamaBridgeArgs {
-  let model = "";
-
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
-    if (arg === "--model") {
-      model = argv[i + 1] ?? "";
-      i += 1;
-    }
-  }
-
-  if (!model.trim()) {
-    throw new Error("Missing required --model argument.");
-  }
-
-  return { model: model.trim() };
+export function parseOllamaBridgeArgs(argv: string[]): ModelBridgeArgs {
+  return parseModelBridgeArgs(argv);
 }
 
 export function parseGatewayRequest(input: string): GatewayRequest {

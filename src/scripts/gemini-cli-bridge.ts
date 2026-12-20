@@ -4,6 +4,7 @@ import { parseAssistantPayloadText } from "../utils/assistant-output.js";
 import { buildPrompt, extractTextContent } from "../utils/prompt.js";
 import { resolveReasoningEffort } from "../utils/reasoning.js";
 import { normalizeToolAlias, normalizeToolName } from "../utils/tools.js";
+import { parseModelBridgeArgs, type ModelBridgeArgs } from "../utils/bridge-args.js";
 
 type FinishReason = "stop" | "tool_calls" | "length" | "content_filter" | "error";
 
@@ -53,26 +54,8 @@ type ParsedToolCall = {
   arguments: string;
 };
 
-type GeminiBridgeArgs = {
-  model: string;
-};
-
-export function parseGeminiBridgeArgs(argv: string[]): GeminiBridgeArgs {
-  let model = "";
-
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
-    if (arg === "--model") {
-      model = argv[i + 1] ?? "";
-      i += 1;
-    }
-  }
-
-  if (!model.trim()) {
-    throw new Error("Missing required --model argument.");
-  }
-
-  return { model: model.trim() };
+export function parseGeminiBridgeArgs(argv: string[]): ModelBridgeArgs {
+  return parseModelBridgeArgs(argv);
 }
 
 export function parseGatewayRequest(input: string): GatewayRequest {
