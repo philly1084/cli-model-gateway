@@ -18,7 +18,7 @@ import {
   resolveAgyModel,
   sanitizeDiagnostic,
 } from "../scripts/agy-subscription-bridge.js";
-import { loadWorkerListenConfig as loadListenConfig } from "../scripts/agy-subscription-worker.js";
+import { createAgySubscriptionWorker, loadWorkerListenConfig as loadListenConfig } from "../scripts/agy-subscription-worker.js";
 
 test("subscription models and prompts stay narrow", () => {
   assert.equal(resolveAgyModel("gemini-4-neon"), "gemini-4-neon");
@@ -208,4 +208,26 @@ test("transient agy entitlement errors are retryable, others are not", () => {
     true,
   );
   assert.equal(isTransientAgyError("PERMISSION_DENIED (code 403)"), false);
+});
+
+test("catalog requires auth and advertises the exact Helium ID", async t => {
+  const server = createAgySubscriptionWorker({
+    bind:"127.0.0.1", port:0, token:"test-token", executable:"must-not-launch", printTimeout:"1s",
+  });
+  await new Promise<void>(resolve => server.listen(0,"127.0.0.1",resolve));
+  t.after(() => { server.close(); });
+  const {port} = server.address() as {port:number};
+  const url = "http://127.0.0.1:" + port + "/v1/models";
+  assert.equal((await fetch(url)).status,401);
+  const response = await fetch(url,{headers:{Authorization:"Bearer test-token"}});
+  assert.equal(response.status,200);
+  const catalog = await response.json() as {object:string,data:Array<{id:string}>};
+  assert.equal(catalog.object,"list");
+  assert.deepEqual(catalog.data.map(row=>row.id),["gemini-4-neon","gemini-4-hydrogen","gemini-helium-low"]);
+});
+test("Helium CLI stays on the exact low ID even when higher effort is requested", () => {
+  const args = buildAgyArgv({model:"gemini-helium-low",prompt:"synthetic",effort:"high"});
+  assert.equal(args[args.indexOf("--model")+1],"gemini-helium-low");
+  assert.ok(!args.includes("--effort"));
+  assert.throws(()=>resolveAgyModel("gemini-helium-high"),/Unsupported/);
 });

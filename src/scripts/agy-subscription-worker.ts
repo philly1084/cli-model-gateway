@@ -1,6 +1,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import process from "node:process";
 import {
+  AGY_SUBSCRIPTION_MODELS,
   buildLocalLaunch,
   loadAgySubscriptionConfig,
   parseAgyJsonOutput,
@@ -76,6 +77,13 @@ export function createAgySubscriptionWorker(config: WorkerListenConfig) {
       }
       if (req.method === "GET" && url.pathname === "/healthz") {
         send(res, 200, { ok: true });
+        return;
+      }
+      if (req.method === "GET" && url.pathname === "/v1/models") {
+        send(res, 200, {
+          object: "list",
+          data: AGY_SUBSCRIPTION_MODELS.map(id => ({ id, object: "model", owned_by: "agy-subscription" })),
+        });
         return;
       }
       if (req.method !== "POST" || url.pathname !== "/v1/complete") {
