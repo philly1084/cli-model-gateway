@@ -166,6 +166,11 @@ providers:
         capabilities: [chat, responses]
         manualOnly: true
         autoEligible: false
+      - id: agy-gemini-helium-low
+        providerModel: gemini-helium-low
+        capabilities: [chat, responses]
+        manualOnly: true
+        autoEligible: false
     responseCommand:
       executable: node
       args:

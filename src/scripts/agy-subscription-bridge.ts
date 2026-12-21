@@ -49,7 +49,13 @@ export interface AgyJsonEnvelope {
   finish_reason?: unknown;
 }
 
-const ALLOWED_MODELS = new Set(["gemini-4-neon", "gemini-4-hydrogen"]);
+export const HELIUM_LOW_MODEL = "gemini-helium-low";
+export const AGY_SUBSCRIPTION_MODELS = Object.freeze([
+  "gemini-4-neon",
+  "gemini-4-hydrogen",
+  HELIUM_LOW_MODEL,
+]);
+const ALLOWED_MODELS = new Set(AGY_SUBSCRIPTION_MODELS);
 const ALLOWED_EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
 const DEFAULT_EXECUTABLE = "agy";
 const DEFAULT_PRINT_TIMEOUT = "10m";
@@ -178,7 +184,10 @@ export function buildAgyArgv(options: {
     options.printTimeout?.trim() || DEFAULT_PRINT_TIMEOUT,
     "--sandbox",
   ];
-  if (options.effort) {
+  if (options.model.trim() === HELIUM_LOW_MODEL) {
+    // The exact CLI ID already sets the effort. Do not let gateway hints override it.
+    args.push("--no-server", "--disable-slash-commands");
+  } else if (options.effort) {
     args.push("--effort", options.effort);
   }
   if (options.settings?.trim()) {
